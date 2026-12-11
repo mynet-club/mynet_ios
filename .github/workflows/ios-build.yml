@@ -1,0 +1,181 @@
+name: Build gnb_ios (iOS arm64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "IPA export method"
+        required: false
+        default: "development"
+        type: choice
+        options:
+          - development
+          - ad-hoc
+          - app-store-connect
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    env:
+      EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build libgnb_ios.a with genuine iPhoneOS SDK
+        run: |
+          chmod +x scripts/build_gnb_ios.sh
+          make build-lib-ios
+          lipo -info dist/ios-arm64/libgnb_ios.a
+          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | head -n 12
+
+      - name: Upload libgnb_ios.a artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libgnb_ios-arm64
+          path: |
+            dist/ios-arm64/libgnb_ios.a
+            dist/ios-arm64/gnb_ios_bridge.h
+            patches/opengnb_ios_driver.patch
+          retention-days: 14
+
+      - name: Install XcodeGen & generate gnb_ios.xcodeproj
+        run: |
+          brew install xcodegen
+          make generate-xcodeproj
+
+      - name: Unsigned iOS build verification (App + PacketTunnel)
+        run: |
+          xcodebuild \
+            -project gnb_ios/gnb_ios.xcodeproj \
+            -scheme gnb_ios \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Check App Store Connect API signing secrets
+        id: signing_check
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          if [ -n "$APPLE_TEAM_ID" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8_BASE64" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ASC API signing secrets not configured yet; skipped signed .ipa export (unsigned iOS build passed)."
+          fi
+
+      - name: Prepare temporary keychain & ASC API key
+        if: steps.signing_check.outputs.enabled == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          echo "$ASC_KEY_P8_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+          chmod 600 "$ASC_KEY_PATH"
+
+      - name: Archive & export signed IPA (Automatic Signing via ASC API)
+        if: steps.signing_check.outputs.enabled == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          ARCHIVE_PATH="$RUNNER_TEMP/gnb_ios.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/export"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+
+          # Inject Team ID while keeping CODE_SIGN_STYLE: Automatic
+          python3 - << 'PYEOF'
+          import os, pathlib
+          p = pathlib.Path("gnb_ios/project.yml")
+          txt = p.read_text()
+          team = os.environ["APPLE_TEAM_ID"]
+          txt = txt.replace('DEVELOPMENT_TEAM: ""', f'DEVELOPMENT_TEAM: "{team}"')
+          p.write_text(txt)
+          PYEOF
+
+          make generate-xcodeproj
+
+          xcodebuild archive \
+            -project gnb_ios/gnb_ios.xcodeproj \
+            -scheme gnb_ios \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -archivePath "$ARCHIVE_PATH" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          cat > "$EXPORT_PLIST" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>destination</key>
+            <string>export</string>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_DIR" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          ls -lh "$EXPORT_DIR"
+
+      - name: Upload signed IPA artifact
+        if: steps.signing_check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gnb_ios-signed-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 14
+
+      - name: Clean up temporary keychain & ASC key
+        if: always() && steps.signing_check.outputs.enabled == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/*.plist

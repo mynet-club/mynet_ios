@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="${1:-iphoneos}"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+GNB_DIR="${ROOT_DIR}/third_party/opengnb"
+NATIVE_DIR="${ROOT_DIR}/native"
+
+CROSS_MODE=0
+case "${MODE}" in
+  iphoneos)
+    if command -v xcrun >/dev/null 2>&1 && xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+      SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+      CC="$(xcrun --sdk iphoneos --find clang)"
+      AR="$(xcrun --sdk iphoneos --find ar)"
+      ARCH_FLAGS="-arch arm64 -isysroot ${SDK_PATH} -miphoneos-version-min=15.0"
+    else
+      # Cross mode (e.g. Linux build host): plain clang with -target arm64-apple-ios
+      # and an Apple SDK sysroot (osxcross MacOSX SDK is fine for this pure-POSIX C
+      # surface; TARGET_OS_IPHONE is driven by the target triple, not the SDK).
+      CROSS_MODE=1
+      SDK_PATH="${IOS_SDK_PATH:-/opt/osxcross/SDK/MacOSX26.5.sdk}"
+      if [ ! -d "${SDK_PATH}" ]; then
+        echo "iOS SDK sysroot not found: ${SDK_PATH} (set IOS_SDK_PATH)" >&2
+        exit 1
+      fi
+      CC="${CC:-clang}"
+      if [ -z "${AR:-}" ]; then
+        if command -v llvm-ar >/dev/null 2>&1; then
+          AR="llvm-ar"
+        else
+          AR="ar"
+        fi
+      fi
+      ARCH_FLAGS="-target arm64-apple-ios15.0 -isysroot ${SDK_PATH} -Wno-incompatible-sysroot"
+    fi
+    OUT_DIR="${ROOT_DIR}/dist/ios-arm64"
+    OBJ_DIR="${ROOT_DIR}/build/ios-arm64"
+    ;;
+  iphonesimulator)
+    SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+    CC="$(xcrun --sdk iphonesimulator --find clang)"
+    AR="$(xcrun --sdk iphonesimulator --find ar)"
+    ARCH_FLAGS="-arch arm64 -isysroot ${SDK_PATH} -mios-simulator-version-min=15.0"
+    OUT_DIR="${ROOT_DIR}/dist/ios-sim-arm64"
+    OBJ_DIR="${ROOT_DIR}/build/ios-sim-arm64"
+    ;;
+  host)
+    CC="clang"
+    AR="ar"
+    ARCH_FLAGS=""
+    OUT_DIR="${ROOT_DIR}/dist/host-check"
+    OBJ_DIR="${ROOT_DIR}/build/host-check"
+    ;;
+  *)
+    echo "Usage: $0 [iphoneos|iphonesimulator|host]" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "${OBJ_DIR}" "${OUT_DIR}"
+
+CFLAGS_COMMON=(
+  -O2
+  -fPIC
+  -DGNB_IOS_BUILD=1
+  -DNO_GZIP=1
+  -I"${GNB_DIR}/src"
+  -I"${GNB_DIR}/libs"
+  -I"${GNB_DIR}/libs/zlib"
+  -I"${NATIVE_DIR}"
+)
+
+# Upstream opengnb keeps its historical warning set (unused vars/labels, etc.).
+# We do NOT patch upstream sources (patch-purity rule), so silence the noise
+# for third_party files only; native/ is compiled strictly below.
+CFLAGS_UPSTREAM=(
+  -Wno-deprecated-non-prototype
+  -Wno-unused-variable
+  -Wno-unused-but-set-variable
+  -Wno-unused-label
+  -Wno-unused-function
+  -Wno-sometimes-uninitialized
+)
+
+CFLAGS_NATIVE=(
+  -Wall
+  -Wextra
+  -Werror
+)
+
+SOURCES=(
+  # Vendored zlib
+  "${GNB_DIR}/libs/zlib/adler32.c"
+  "${GNB_DIR}/libs/zlib/deflate.c"
+  "${GNB_DIR}/libs/zlib/inffast.c"
+  "${GNB_DIR}/libs/zlib/inflate.c"
+  "${GNB_DIR}/libs/zlib/inftrees.c"
+  "${GNB_DIR}/libs/zlib/trees.c"
+  "${GNB_DIR}/libs/zlib/zutil.c"
+
+  # Vendored ed25519 + hash
+  "${GNB_DIR}/libs/ed25519/add_scalar.c"
+  "${GNB_DIR}/libs/ed25519/fe.c"
+  "${GNB_DIR}/libs/ed25519/ge.c"
+  "${GNB_DIR}/libs/ed25519/key_exchange.c"
+  "${GNB_DIR}/libs/ed25519/keypair.c"
+  "${GNB_DIR}/libs/ed25519/sc.c"
+  "${GNB_DIR}/libs/ed25519/seed.c"
+  "${GNB_DIR}/libs/ed25519/sha512.c"
+  "${GNB_DIR}/libs/ed25519/sign.c"
+  "${GNB_DIR}/libs/ed25519/verify.c"
+  "${GNB_DIR}/libs/hash/murmurhash.c"
+
+  # GNB crypto
+  "${GNB_DIR}/src/gnb_binary.c"
+  "${GNB_DIR}/src/crypto/arc4/arc4.c"
+  "${GNB_DIR}/src/crypto/xor/xor.c"
+  "${GNB_DIR}/src/crypto/random/gnb_random.c"
+
+  # GNB core (excluding cli/gnb.c, gnb_daemon.c, gnb_drv_darwin.c, unix_platform.c fork)
+  "${GNB_DIR}/src/gnb_argv.c"
+  "${GNB_DIR}/src/gnb_core.c"
+  "${GNB_DIR}/src/gnb_worker.c"
+  "${GNB_DIR}/src/gnb_ctl_block.c"
+  "${GNB_DIR}/src/gnb_address.c"
+  "${GNB_DIR}/src/gnb_primary_worker.c"
+  "${GNB_DIR}/src/gnb_pf_worker.c"
+  "${GNB_DIR}/src/gnb_node_worker.c"
+  "${GNB_DIR}/src/gnb_index_worker.c"
+  "${GNB_DIR}/src/gnb_index_service_worker.c"
+  "${GNB_DIR}/src/gnb_secure_index_worker.c"
+  "${GNB_DIR}/src/gnb_secure_index_service_worker.c"
+  "${GNB_DIR}/src/gnb_detect_worker.c"
+  "${GNB_DIR}/src/gnb_conf.c"
+  "${GNB_DIR}/src/gnb_conf_file.c"
+  "${GNB_DIR}/src/gnb_config_lite.c"
+  "${GNB_DIR}/src/gnb_node.c"
+  "${GNB_DIR}/src/gnb_udp.c"
+  "${GNB_DIR}/src/gnb_payload16.c"
+  "${GNB_DIR}/src/gnb_ring_buffer_fixed.c"
+  "${GNB_DIR}/src/gnb_time.c"
+  "${GNB_DIR}/src/gnb_lru32.c"
+  "${GNB_DIR}/src/gnb_fixed_pool.c"
+  "${GNB_DIR}/src/gnb_doubly_linked_list.c"
+  "${GNB_DIR}/src/gnb_alloc.c"
+  "${GNB_DIR}/src/gnb_mmap.c"
+  "${GNB_DIR}/src/gnb_realpath.c"
+  "${GNB_DIR}/src/gnb_arg_list.c"
+  "${GNB_DIR}/src/gnb_log.c"
+  "${GNB_DIR}/src/gnb_hash32.c"
+  "${GNB_DIR}/src/gnb_keys.c"
+  "${GNB_DIR}/src/gnb_nodeid.c"
+  "${GNB_DIR}/src/gnb_mod_register.c"
+
+  # Packet filters
+  "${GNB_DIR}/src/gnb_pf.c"
+  "${GNB_DIR}/src/gnb_unified_forwarding.c"
+  "${GNB_DIR}/src/packet_filter/gnb_pf_route.c"
+  "${GNB_DIR}/src/packet_filter/gnb_pf_crypto_xor.c"
+  "${GNB_DIR}/src/packet_filter/gnb_pf_crypto_arc4.c"
+  "${GNB_DIR}/src/packet_filter/gnb_pf_zip.c"
+  "${GNB_DIR}/src/packet_filter/gnb_pf_dump.c"
+
+  # iOS driver & bridge
+  "${NATIVE_DIR}/gnb_drv_ios.c"
+  "${NATIVE_DIR}/gnb_ios_bridge.c"
+)
+
+OBJS=()
+if [ "${CROSS_MODE}" = "1" ]; then MODE_TAG="${MODE} cross"; else MODE_TAG="${MODE}"; fi
+echo "==> Building libgnb_ios.a (${MODE_TAG}, CC=${CC}, AR=${AR})..."
+for src in "${SOURCES[@]}"; do
+  base="$(basename "${src}" .c)"
+  parent="$(basename "$(dirname "${src}")")"
+  obj="${OBJ_DIR}/${parent}_${base}.o"
+  case "${src}" in
+    "${NATIVE_DIR}"/*) EXTRA_CFLAGS=("${CFLAGS_NATIVE[@]}") ;;
+    *)                EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}") ;;
+  esac
+  "${CC}" ${ARCH_FLAGS} "${CFLAGS_COMMON[@]}" "${EXTRA_CFLAGS[@]}" -c "${src}" -o "${obj}"
+  OBJS+=("${obj}")
+done
+
+LIB_PATH="${OUT_DIR}/libgnb_ios.a"
+rm -f "${LIB_PATH}"
+"${AR}" rcs "${LIB_PATH}" "${OBJS[@]}"
+cp "${NATIVE_DIR}/gnb_ios_bridge.h" "${OUT_DIR}/"
+
+echo "==> Built: ${LIB_PATH} ($(wc -c < "${LIB_PATH}" | tr -d ' ') bytes)"

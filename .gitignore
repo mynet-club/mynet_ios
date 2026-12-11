@@ -1,0 +1,12 @@
+.DS_Store
+build/
+dist/
+*.o
+*.a
+*.xcframework/
+*.xcarchive/
+*.ipa
+gnb_ios/gnb_ios.xcodeproj/
+gnb_ios/DerivedData/
+xcuserdata/
+*.xcuserstate

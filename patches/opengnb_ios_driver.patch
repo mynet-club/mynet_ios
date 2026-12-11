@@ -1,0 +1,35 @@
+diff --git a/src/gnb_core.c b/src/gnb_core.c
+index 08f05a1..fe6ba84 100644
+--- a/src/gnb_core.c
++++ b/src/gnb_core.c
+@@ -234,8 +234,12 @@ gnb_core_t* gnb_core_create(gnb_conf_t *conf) {
+ #endif
+ 
+ #if defined(__APPLE__)
++#if defined(GNB_IOS_BUILD) || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
++    gnb_core->drv = &gnb_tun_drv_ios;
++#else
+     gnb_core->drv = &gnb_tun_drv_darwin;
+ #endif
++#endif
+ 
+ #if defined(__OpenBSD__)
+     gnb_core->drv = &gnb_tun_drv_openbsd;
+diff --git a/src/gnb_tun_drv.h b/src/gnb_tun_drv.h
+index 8ea73a6..eb8c496 100644
+--- a/src/gnb_tun_drv.h
++++ b/src/gnb_tun_drv.h
+@@ -49,8 +49,13 @@ extern gnb_tun_drv_t gnb_tun_drv_netbsd;
+ #endif
+ 
+ #if defined(__APPLE__)
++#include <TargetConditionals.h>
++#if defined(GNB_IOS_BUILD) || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
++extern gnb_tun_drv_t gnb_tun_drv_ios;
++#else
+ extern gnb_tun_drv_t gnb_tun_drv_darwin;
+ #endif
++#endif
+ 
+ #if defined(__linux__)
+ extern gnb_tun_drv_t gnb_tun_drv_linux;
