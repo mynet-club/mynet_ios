@@ -126,7 +126,25 @@ jobs:
 
           make generate-xcodeproj
 
-          xcodebuild archive \
+          # Annotate the known Apple-account-side blocker with an actionable checklist
+          report_signing_blocker() {
+            local log="$1"
+            if grep -q "not allowed to perform this operation" "$log"; then
+              echo "::error title=ASC Key 无签名权限::Apple 账号侧前置未满足（Key ${ASC_KEY_ID}）：1) App Store Connect 首页黄条 → Business → Agreements, Check → 接受更新后的 Program License Agreement；2) Users and Access → Integrations → App Store Connect API → Key ${ASC_KEY_ID} 需 App Manager/Admin 角色且 Access to Certificates, Identifiers & Profiles = All resources（Key 不可改则新建 Key 并更新 Secrets ASC_KEY_ID / ASC_KEY_P8_BASE64）；3) 可选预配 Identifiers：club.mynet.gnb(.tunnel) 与 App Group group.club.mynet.ios。详见 README《App Store Connect 前置配置》。"
+            fi
+          }
+
+          run_xc() {
+            local log="$1"; shift
+            set +e
+            "$@" 2>&1 | tee "$log"
+            local st=${PIPESTATUS[0]}
+            set -e
+            if [ "$st" -ne 0 ]; then report_signing_blocker "$log"; fi
+            return "$st"
+          }
+
+          run_xc "$RUNNER_TEMP/archive.log" xcodebuild archive \
             -project gnb_ios/gnb_ios.xcodeproj \
             -scheme gnb_ios \
             -sdk iphoneos \
@@ -151,11 +169,13 @@ jobs:
             <string>${APPLE_TEAM_ID}</string>
             <key>destination</key>
             <string>export</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
           </dict>
           </plist>
           EOF
 
-          xcodebuild -exportArchive \
+          run_xc "$RUNNER_TEMP/export.log" xcodebuild -exportArchive \
             -archivePath "$ARCHIVE_PATH" \
             -exportPath "$EXPORT_DIR" \
             -exportOptionsPlist "$EXPORT_PLIST" \

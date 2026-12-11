@@ -40,6 +40,19 @@ make generate-xcodeproj
 make patch-upstream
 ```
 
+## App Store Connect 前置配置（签名链路卡点）
+
+GitHub Actions Stage 1（真 `iPhoneOS.sdk` 编 `libgnb_ios.a` + 无签名双 Target 构建）不依赖 Apple 账号，永远会绿。
+签名导出 `.ipa`（`gnb_ios-signed-ipa` Artifact）需要以下 Portal 侧前置，缺一则 archive 报
+`Communication with Apple failed: You are not allowed to perform this operation`（ASC Key 对 Identifiers/Provisioning 无写权限）：
+
+1. **接受最新 Program License Agreement**：App Store Connect 首页黄条 → **Business** → **Agreements, Check** → 接受待签协议（最常见的「not allowed」原因）。
+2. **确认 API Key 权限**：**Users and Access** → **Integrations**（App Store Connect API）→ Key `2R3723Q82P` → 角色需 **App Manager**（或 Admin），且 **Access to Certificates, Identifiers & Profiles** = **All resources**。Key 的角色/权限创建后不可改——不满足则新建 Key（Role 选 App Manager，勾选上述 Access），再更新 GitHub Secrets `ASC_KEY_ID` 与 `ASC_KEY_P8_BASE64`。
+3. **（可选）预注册 Identifiers**：**Certificates, Identifiers & Profiles** → **Identifiers** → `+` → **App IDs** → 填 `club.mynet.gnb`（名称 MyNet GNB iOS）与 `club.mynet.gnb.tunnel`（MyNet GNB Packet Tunnel），勾选 Capabilities：**App Groups**（`group.club.mynet.ios`）与 **Network Extensions**（Packet Tunnel）。Xcode 自动签名也能代注册，但需步骤 2 的权限；预注册可让首跑更稳。
+4. **（ad-hoc/development 导出）注册测试设备**：**Devices** → `+` 填测试机 UDID（Xcode → Window → Devices and Simulators 读取）。当前账号已有 5 台已注册设备，可直接使用。
+
+完成后在 Actions 上 **Re-run jobs**（或重新 `workflow_dispatch`），`gnb_ios-signed-ipa` Artifact 即导出。
+
 ## 后续阶段规划
 
 - **Phase 2**：数据面切回 `mynet_gnb`，集成 `mynet_agent`（Go `gomobile` XCFramework）+ `mynet_gui`（`WKWebView`）。
