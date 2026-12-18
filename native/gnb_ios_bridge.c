@@ -3,7 +3,7 @@
  *
  * Key design choices for iOS:
  *  - Hardcodes Jetsam-safe flags (index-service-worker=off, pf-worker=0,
- *    memory=tiny, worker queues=255, zip-level=0) to stay well under 50 MB.
+ *    memory=tiny, worker queues=255, zip-level=-1) to stay well under 50 MB.
  *  - Installs SIGALRM handler without SA_RESTART and ignores SIGPIPE.
  *  - Implements dup2()-based UDP socket rebinding on Wi-Fi <-> 5G transitions
  *    so gnb_primary_worker's select() fd_set stays valid with zero restart.
@@ -195,7 +195,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
         "--pf-worker=0",
         "--node-worker-queue=255",
         "--index-worker-queue=255",
-        "--zip-level=0",
+        "--zip-level=-1",
         "--file-log-level=2",
         NULL
     };
@@ -217,7 +217,9 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
     conf->daemon = 0;
     conf->activate_index_service_worker = 0;
     conf->pf_worker_num = 0;
-    conf->zip_level = 0;
+    // Level zero also removes the inbound decompressor. Peers using zip auto
+    // can compress DNS replies even when small control packets stay plain.
+    if (conf->zip_level == 0) conf->zip_level = -1;
     if (conf->node_woker_queue_length > 0xFF) {
         conf->node_woker_queue_length = 0xFF;
     }
@@ -225,6 +227,10 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
         conf->index_woker_queue_length = 0xFF;
     }
 
+    // Limit full address detection to 20 probes per second on mobile.
+    if (conf->address_detect_interval_usec < 50000) {
+        conf->address_detect_interval_usec = 50000;
+    }
     gnb_core_t *core = gnb_core_create(conf);
     free(conf);
 

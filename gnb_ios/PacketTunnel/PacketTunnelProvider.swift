@@ -304,7 +304,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ("192.168.0.0", 16),
                 ("100.64.0.0", 10),
                 ("169.254.0.0", 16),
-                ("127.0.0.0", 8),
+                // iOS rejects loopback destinations in NEIPv4Route, unlike Android/macOS.
                 ("224.0.0.0", 4),
                 ("255.255.255.255", 32),
             ]

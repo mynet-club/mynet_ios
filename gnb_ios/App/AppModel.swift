@@ -470,7 +470,7 @@ final class AppModel: ObservableObject {
             return (p.latencyMs > 0 ? "直连 · \(p.latencyMs)ms" : "直连", Palette.greenDark)
         }
         if p.latencyMs > 0 {
-            return ("中继 · \(p.latencyMs)ms", Palette.blueDark)
+            return ("延迟 · \(p.latencyMs)ms", Palette.blueDark)
         }
         return ("出口离线", Color(hex: "#B45309"))
     }

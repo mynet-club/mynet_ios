@@ -8,7 +8,7 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 - **PacketTunnel 扩展（`club.mynet.gnb.tunnel`）**：`startTunnel` 启动内嵌 Go agent（复用扩展进程内 agent）并加载 `libgnb_ios.a`（OpenGNB v1.6.9 iOS 驱动 + `gnb_proxy`），按 `ios_vpn.conf` / `android_vpn.conf` 的 `mode`（`rule` / `bypass_lan` / `global`）构建 `NEIPv4Settings` 路由、排除段与 DNS 设置，运行期间每 2 秒写一次 `run/status.json`、`run/peers.json`，并上报流量/在线数给 agent；支持 app 消息 IPC（`STATUS` / `PEERS` / `REBIND` / `DNS_RELOAD` / `DNS_REFRESH`）。
 - **合规 TUN 桥接**：采用 `NEPacketTunnelFlow`（`readPackets` / `writePackets`）+ `socketpair(AF_UNIX, SOCK_DGRAM)` 桥接给 `gnb_drv_ios.c`，100% 公开 API，无 4 字节 Darwin `utun` PI 头。
 - **智能 DNS**：虚拟 IP `198.18.0.53` 拦截 DNS，国内域名直连 223.5.5.5 / 119.29.29.29，海外/代理域名走出口 DNS（默认 1.1.1.1, 8.8.8.8）；支持自定义强制出口/直连域名热生效、云端基线刷新；内嵌 `chinaip.txt` / `interip.txt` 供 `bypass_lan` 排除，24 小时自动刷新。
-- **50 MB Jetsam 内存裁剪**：硬编码锁定 `--index-service-worker=off`、`--pf-worker=0`、`--memory=tiny`、`--node-worker-queue=255`、`--index-worker-queue=255`、`--zip-level=0`。
+- **50 MB Jetsam 内存裁剪**：硬编码锁定 `--index-service-worker=off`、`--pf-worker=0`、`--memory=tiny`、`--node-worker-queue=255`、`--index-worker-queue=255`。压缩沿用节点配置，默认 `zip auto` 和 `zip-level -1`，级别 0 回退到 -1。级别 0 会同时关闭入站解压，导致对端压缩的 DNS 响应和数据包无法交付。
 - **App Group 共享容器（`group.club.mynet.ios`，模拟器/无 entitlement 时回退 `Library/Application Support/mynet_group`）**：
   - `<container>/mynet/`：agent home（`conf/`、`var/bundle.json`、`var/proxy/`、`logs/`、`conf/local/custom_*_domains.txt`）
   - `<container>/conf/`、`<container>/run/`：隧道配置与运行时文件（`node.conf`、`route.conf`、`address.conf`、`security/`、`status.json`、`peers.json`、`last_error.txt`、`logs/std.log`）

@@ -108,7 +108,10 @@ struct ConnectTab: View {
             return ("● 正在重连...", Palette.amber)
         }
         if model.running {
-            return ("● 已连接", Palette.green)
+            if !model.proxyExitId.isEmpty && model.exitPeer?.online != true {
+                return ("● 等待出口", Palette.amber)
+            }
+            return ("● 隧道已连接", Palette.green)
         }
         if model.tunnelError {
             return ("● 连接失败", Palette.red)

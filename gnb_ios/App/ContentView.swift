@@ -25,6 +25,15 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.light)
+        #if DEBUG
+        .task {
+            guard ProcessInfo.processInfo.environment["MYNET_DEBUG_CONNECT"] == "1" else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !Task.isCancelled && !model.running && !model.reconnecting {
+                model.startTunnel()
+            }
+        }
+        #endif
         .onReceive(ticker) { _ in
             model.tick()
             if model.activeTab == 2 && model.settingsSubTab == 6 {

@@ -205,63 +205,63 @@ static int read_tun_ios(gnb_core_t *gnb_core, void *buf, size_t buf_size) {
     if (gnb_core->tun_fd < 0) {
         return -1;
     }
-    for (;;) {
-        rlen = read(gnb_core->tun_fd, buf, buf_size);
-        if (rlen <= 0 || !g_smart_dns_enabled ||
-            (size_t)rlen < sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr) + 12) {
-            return (int)rlen;
-        }
-        uint8_t *pkt = (uint8_t *)buf;
-        struct gnb_ios_iphdr *ip = (struct gnb_ios_iphdr *)pkt;
-        if (ip->version != 4 || ip->protocol != IPPROTO_UDP) {
-            return (int)rlen;
-        }
-        size_t ihl = (size_t)ip->ihl * 4;
-        if (ihl < sizeof(struct gnb_ios_iphdr) || (size_t)rlen < ihl + sizeof(struct gnb_ios_udphdr) + 12) {
-            return (int)rlen;
-        }
-        if (ip->daddr != g_virtual_dns_nbo) {
-            return (int)rlen;
-        }
-        struct gnb_ios_udphdr *udp = (struct gnb_ios_udphdr *)(pkt + ihl);
-        if (udp->dest != htons(53)) {
-            return (int)rlen;
-        }
-        uint8_t *dns = pkt + ihl + sizeof(struct gnb_ios_udphdr);
-        size_t dns_len = (size_t)rlen - ihl - sizeof(struct gnb_ios_udphdr);
-        char qname[256];
-        if (!parse_dns_qname(dns, dns_len, qname, sizeof(qname))) {
-            ip->daddr = g_overseas_dns_nbo;
-            fix_ipv4_udp_checksums(pkt, (size_t)rlen);
-            return (int)rlen;
-        }
-        if (mynet_dns_should_proxy(qname)) {
-            ip->daddr = g_overseas_dns_nbo;
-            fix_ipv4_udp_checksums(pkt, (size_t)rlen);
-            return (int)rlen;
-        }
-        if (dns_len <= 1500 && __sync_fetch_and_add(&g_dom_dns_inflight, 1) < 16) {
-            dom_dns_task_t *task = (dom_dns_task_t *)malloc(sizeof(dom_dns_task_t));
-            if (task) {
-                task->tun_fd = gnb_core->tun_fd;
-                task->client_ip_nbo = ip->saddr;
-                task->client_port_nbo = udp->source;
-                task->virtual_dns_nbo = g_virtual_dns_nbo;
-                task->req_len = (int)dns_len;
-                memcpy(task->req, dns, dns_len);
-                pthread_t tid;
-                if (pthread_create(&tid, NULL, domestic_dns_worker, task) == 0) {
-                    pthread_detach(tid);
-                    continue;
-                }
-                free(task);
-            }
-        }
-        __sync_fetch_and_sub(&g_dom_dns_inflight, 1);
+    rlen = read(gnb_core->tun_fd, buf, buf_size);
+    if (rlen <= 0 || !g_smart_dns_enabled ||
+        (size_t)rlen < sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr) + 12) {
+        return (int)rlen;
+    }
+    uint8_t *pkt = (uint8_t *)buf;
+    struct gnb_ios_iphdr *ip = (struct gnb_ios_iphdr *)pkt;
+    if (ip->version != 4 || ip->protocol != IPPROTO_UDP) {
+        return (int)rlen;
+    }
+    size_t ihl = (size_t)ip->ihl * 4;
+    if (ihl < sizeof(struct gnb_ios_iphdr) || (size_t)rlen < ihl + sizeof(struct gnb_ios_udphdr) + 12) {
+        return (int)rlen;
+    }
+    if (ip->daddr != g_virtual_dns_nbo) {
+        return (int)rlen;
+    }
+    struct gnb_ios_udphdr *udp = (struct gnb_ios_udphdr *)(pkt + ihl);
+    if (udp->dest != htons(53)) {
+        return (int)rlen;
+    }
+    uint8_t *dns = pkt + ihl + sizeof(struct gnb_ios_udphdr);
+    size_t dns_len = (size_t)rlen - ihl - sizeof(struct gnb_ios_udphdr);
+    char qname[256];
+    if (!parse_dns_qname(dns, dns_len, qname, sizeof(qname))) {
         ip->daddr = g_overseas_dns_nbo;
         fix_ipv4_udp_checksums(pkt, (size_t)rlen);
         return (int)rlen;
     }
+    if (mynet_dns_should_proxy(qname)) {
+        ip->daddr = g_overseas_dns_nbo;
+        fix_ipv4_udp_checksums(pkt, (size_t)rlen);
+        return (int)rlen;
+    }
+    if (dns_len <= 1500 && __sync_fetch_and_add(&g_dom_dns_inflight, 1) < 16) {
+        dom_dns_task_t *task = (dom_dns_task_t *)malloc(sizeof(dom_dns_task_t));
+        if (task) {
+            task->tun_fd = gnb_core->tun_fd;
+            task->client_ip_nbo = ip->saddr;
+            task->client_port_nbo = udp->source;
+            task->virtual_dns_nbo = g_virtual_dns_nbo;
+            task->req_len = (int)dns_len;
+            memcpy(task->req, dns, dns_len);
+            pthread_t tid;
+            if (pthread_create(&tid, NULL, domestic_dns_worker, task) == 0) {
+                pthread_detach(tid);
+                // TUN and UDP share one select loop. A second read would
+                // block incoming UDP until another TUN packet arrives.
+                return 0;
+            }
+            free(task);
+        }
+    }
+    if (dns_len <= 1500) __sync_fetch_and_sub(&g_dom_dns_inflight, 1);
+    ip->daddr = g_overseas_dns_nbo;
+    fix_ipv4_udp_checksums(pkt, (size_t)rlen);
+    return (int)rlen;
 }
 
 static int write_tun_ios(gnb_core_t *gnb_core, void *buf, size_t buf_size) {
