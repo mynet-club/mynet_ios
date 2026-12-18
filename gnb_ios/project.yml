@@ -27,6 +27,17 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: club.mynet.gnb
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/App-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../native"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../dist/ios-arm64"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(PROJECT_DIR)/../dist/ios-sim-x86_64"
+          - "$(PROJECT_DIR)/../dist/ios-sim-arm64"
+        OTHER_LDFLAGS:
+          - "-lmynet_agent"
+          - "-lpthread"
     dependencies:
       - target: PacketTunnel
         embed: true
@@ -50,6 +61,10 @@ targets:
           - "$(PROJECT_DIR)/../native"
         LIBRARY_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../dist/ios-arm64"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
+          - "$(PROJECT_DIR)/../dist/ios-sim-x86_64"
+          - "$(PROJECT_DIR)/../dist/ios-sim-arm64"
         OTHER_LDFLAGS:
           - "-lgnb_ios"
+          - "-lmynet_agent"
           - "-lpthread"

@@ -8,20 +8,63 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathObservation: NSKeyValueObservation?
     private var rebindWorkItem: DispatchWorkItem?
     private let controlQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.control")
+    private let statusQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.status")
+    private var statusTimer: DispatchSourceTimer?
+    private var activeMode: GnbRouteMode = .rule
+    private var startedAt: Int64 = 0
+    private var smartDnsEnabled = false
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         logger.info("startTunnel requested")
+        gnb_ios_stop()
 
         do {
             try AppGroupPaths.ensureDirectoriesExist()
-            let config = try GnbConfigParser.parseAndValidate(confDir: AppGroupPaths.confDirURL)
+            GnbStatusStore.clearLastError()
 
-            let settings = buildNetworkSettings(from: config)
+            let agentState = AgentBridge.ensureStarted(
+                homeDir: AppGroupPaths.homeURL,
+                defaultGateway: (options?[GnbTunnelOptions.gateway] as? String) ?? AgentBridge.defaultGateway,
+                deviceName: (options?[GnbTunnelOptions.deviceName] as? String) ?? "ios"
+            )
+            if (agentState["ok"] as? Bool) != true {
+                logger.error("agent start warning: \(String(describing: agentState["error"]), privacy: .public)")
+            }
+            _ = AgentBridge.dnsInit(homeDir: AppGroupPaths.homeURL.path)
+
+            let confDir: URL
+            if let raw = options?[GnbTunnelOptions.confDir] as? String, !raw.isEmpty {
+                confDir = URL(fileURLWithPath: raw, isDirectory: true)
+            } else {
+                confDir = AppGroupPaths.confDirURL
+            }
+            let modeOverride = (options?[GnbTunnelOptions.mode] as? String).map { GnbRouteMode.from($0) }
+            let spec = try GnbConfigParser.parseAndValidate(confDir: confDir, modeOverride: modeOverride)
+            activeMode = spec.routeMode
+            try? FileManager.default.removeItem(at: AppGroupPaths.peersJSONURL)
+            GnbStatusStore.writeStatus(GnbStatusPayload(
+                running: false,
+                uuid: nil,
+                ip4: nil,
+                peersOnline: nil,
+                peersTotal: nil,
+                rxBytes: nil,
+                txBytes: nil,
+                startedAt: nil,
+                mode: activeMode.rawValue,
+                proxyEnabled: nil,
+                proxyClient: nil,
+                smartDns: nil
+            ))
+
+            let region = SplitRoutingHelper.detectRegion()
+            let settings = buildNetworkSettings(from: spec, region: region)
+
             setTunnelNetworkSettings(settings) { [weak self] error in
                 guard let self else { return }
                 if let error {
                     self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
-                    completionHandler(error)
+                    self.failStart(error, completionHandler)
                     return
                 }
 
@@ -30,38 +73,53 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let gnbTunFd = try bridge.start()
                     self.flowBridge = bridge
 
-                    let rc = AppGroupPaths.confDirURL.path.withCString { confPath in
+                    let useSmartDns = (spec.routeMode == .bypassLan)
+                    let overseasDns = spec.dnsServers.first ?? "1.1.1.1"
+                    self.smartDnsEnabled = useSmartDns
+                    overseasDns.withCString { dnsPtr in
+                        gnb_ios_set_smart_dns(useSmartDns ? 1 : 0, dnsPtr)
+                    }
+
+                    let rc = confDir.path.withCString { confPath in
                         AppGroupPaths.runDirURL.path.withCString { runPath in
                             gnb_ios_start(confPath, runPath, gnbTunFd)
                         }
                     }
-
                     guard rc == 0 else {
                         bridge.stopSwiftEnd()
                         bridge.closeGnbEnd()
                         self.flowBridge = nil
-                        let startErr = NSError(
+                        let err = NSError(
                             domain: "club.mynet.gnb",
                             code: Int(rc),
                             userInfo: [NSLocalizedDescriptionKey: "gnb_ios_start failed with code \(rc)"]
                         )
                         self.logger.error("gnb_ios_start failed: \(rc)")
-                        completionHandler(startErr)
+                        self.failStart(err, completionHandler)
                         return
                     }
 
+                    self.startedAt = Int64(Date().timeIntervalSince1970)
                     self.observeDefaultPath()
-                    self.logger.info("OpenGNB started (nodeId=\(config.localNodeId), ip=\(config.ipv4Address, privacy: .public), mtu=\(config.mtu))")
+                    self.startStatusReporter(spec: spec, confDir: confDir)
+                    self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), mtu=\(spec.mtu))")
                     completionHandler(nil)
                 } catch {
                     self.logger.error("PacketFlowBridge start failed: \(error.localizedDescription, privacy: .public)")
-                    completionHandler(error)
+                    self.failStart(error, completionHandler)
                 }
             }
         } catch {
             logger.error("Config validation failed: \(error.localizedDescription, privacy: .public)")
-            completionHandler(error)
+            failStart(error, completionHandler)
         }
+    }
+
+    private func failStart(_ error: Error, _ completionHandler: @escaping (Error?) -> Void) {
+        GnbStatusStore.writeLastError(error.localizedDescription)
+        AgentBridge.updateVpnStats(running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
+        AgentBridge.stop()
+        completionHandler(error)
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -70,17 +128,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathObservation = nil
         rebindWorkItem?.cancel()
         rebindWorkItem = nil
+        statusTimer?.cancel()
+        statusTimer = nil
 
         controlQueue.async { [weak self] in
             guard let self else {
                 completionHandler()
                 return
             }
-            // Close Swift end first so select(tun_fd) wakes up cleanly with EOF.
             self.flowBridge?.stopSwiftEnd()
             gnb_ios_stop()
             self.flowBridge?.closeGnbEnd()
             self.flowBridge = nil
+            self.startedAt = 0
+            AgentBridge.updateVpnStats(running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
+            AgentBridge.stop()
+            GnbStatusStore.writeStatus(GnbStatusPayload(
+                running: false,
+                uuid: nil,
+                ip4: nil,
+                peersOnline: nil,
+                peersTotal: nil,
+                rxBytes: nil,
+                txBytes: nil,
+                startedAt: nil,
+                mode: self.activeMode.rawValue,
+                proxyEnabled: nil,
+                proxyClient: nil,
+                smartDns: nil
+            ))
             self.logger.info("OpenGNB stopped cleanly")
             completionHandler()
         }
@@ -90,16 +166,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let cmdStr = String(data: messageData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch GnbIPCCommand(rawValue: cmdStr) {
         case .status:
-            var buf = [CChar](repeating: 0, count: 1024)
-            let n = gnb_ios_get_status_json(&buf, buf.count)
-            if n > 0 {
-                completionHandler?(Data(bytes: buf, count: Int(n)))
-            } else {
-                completionHandler?("{\"running\":false}".data(using: .utf8))
-            }
+            completionHandler?(currentStatusData())
+        case .peers:
+            completionHandler?(currentPeersData())
         case .rebind:
             scheduleSocketRebind(delay: 0.05)
             completionHandler?("{\"ok\":true}".data(using: .utf8))
+        case .dnsReload:
+            DispatchQueue.global(qos: .utility).async {
+                let resp = AgentBridge.dnsReload()
+                let data = try? JSONSerialization.data(withJSONObject: resp, options: [])
+                completionHandler?(data)
+            }
+        case .dnsRefresh:
+            DispatchQueue.global(qos: .utility).async {
+                let resp = AgentBridge.dnsRefreshBaseline()
+                let data = try? JSONSerialization.data(withJSONObject: resp, options: [])
+                completionHandler?(data)
+            }
         case nil:
             completionHandler?(nil)
         }
@@ -115,25 +199,148 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         scheduleSocketRebind(delay: 0.3)
     }
 
-    // MARK: - Private Helpers
-    // Loop safety: never set NEIPv6Settings here. Upstream maps overlay IPv6 onto
-    // 64:ff9b::/96 (the well-known NAT64 prefix); routing it into the tunnel would
-    // blackhole synthesized IPv4 access on NAT64 networks. IPv6 stays physical,
-    // so address.conf IPv6 endpoints can never loop either.
-    private func buildNetworkSettings(from config: GnbTunnelConfig) -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        settings.mtu = NSNumber(value: config.mtu)
+    // MARK: - Status reporter
 
-        let ipv4 = NEIPv4Settings(addresses: [config.ipv4Address], subnetMasks: [config.ipv4SubnetMask])
-        ipv4.includedRoutes = config.includedIPv4Routes.map {
-            NEIPv4Route(destinationAddress: $0.destination, subnetMask: $0.subnetMask)
-        }
-        if !config.excludedIPv4Addresses.isEmpty {
-            ipv4.excludedRoutes = config.excludedIPv4Addresses.map {
-                NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255")
+    private func startStatusReporter(spec: GnbTunSpec, confDir: URL) {
+        statusTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: statusQueue)
+        timer.schedule(deadline: .now() + 0.5, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let status = self.currentStatusPayload()
+            GnbStatusStore.writeStatus(status)
+            if let peersData = self.currentPeersData() {
+                try? peersData.write(to: AppGroupPaths.peersJSONURL, options: .atomic)
+            }
+            if status.running {
+                AgentBridge.updateVpnStats(
+                    running: true,
+                    localIp: status.ip4 ?? "",
+                    peersOnline: Int(status.peersOnline ?? 0),
+                    peersTotal: Int(status.peersTotal ?? 0),
+                    rx: Int64(status.rxBytes ?? 0),
+                    tx: Int64(status.txBytes ?? 0)
+                )
             }
         }
+        statusTimer = timer
+        timer.resume()
+        _ = confDir
+    }
+
+    private func currentStatusPayload() -> GnbStatusPayload {
+        var status = GnbStatusPayload(
+            running: false,
+            uuid: nil,
+            ip4: nil,
+            peersOnline: nil,
+            peersTotal: nil,
+            rxBytes: nil,
+            txBytes: nil,
+            startedAt: nil,
+            mode: activeMode.rawValue,
+            proxyEnabled: nil,
+            proxyClient: nil,
+            smartDns: smartDnsEnabled
+        )
+        var buf = [CChar](repeating: 0, count: 2048)
+        let n = gnb_ios_get_status_json(&buf, buf.count)
+        if n > 0,
+           let decoded = try? JSONDecoder().decode(GnbStatusPayload.self, from: Data(bytes: buf, count: Int(n))) {
+            status = decoded
+            status.startedAt = startedAt > 0 ? startedAt : nil
+            status.mode = activeMode.rawValue
+            status.smartDns = smartDnsEnabled
+        }
+        return status
+    }
+
+    private func currentStatusData() -> Data {
+        let status = currentStatusPayload()
+        return (try? JSONEncoder().encode(status)) ?? Data("{\"running\":false}".utf8)
+    }
+
+    private func currentPeersData() -> Data? {
+        let capacity = 128 * 1024
+        var buf = [CChar](repeating: 0, count: capacity)
+        let n = gnb_ios_get_peers_json(&buf, buf.count)
+        if n > 0 {
+            return Data(bytes: buf, count: Int(n))
+        }
+        return Data("[]".utf8)
+    }
+
+    // MARK: - Network settings
+
+    private func buildNetworkSettings(from spec: GnbTunSpec, region: String) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        settings.mtu = NSNumber(value: spec.mtu)
+
+        let ipv4 = NEIPv4Settings(addresses: [spec.localIpv4], subnetMasks: [spec.ipv4SubnetMask])
+        var included: [NEIPv4Route] = []
+        var excluded: [NEIPv4Route] = []
+        let staticEndpoints = Set(spec.excludedIPv4Addresses)
+
+        func addIncluded(_ network: String, _ prefix: Int) {
+            included.append(NEIPv4Route(destinationAddress: network, subnetMask: GnbIPv4.prefixToMask(prefix)))
+        }
+        func addExcluded(_ network: String, _ prefix: Int) {
+            excluded.append(NEIPv4Route(destinationAddress: network, subnetMask: GnbIPv4.prefixToMask(prefix)))
+        }
+
+        switch spec.routeMode {
+        case .rule:
+            for r in spec.routes {
+                included.append(NEIPv4Route(destinationAddress: r.destination, subnetMask: r.subnetMask))
+            }
+            for ip in staticEndpoints {
+                addExcluded(ip, 32)
+            }
+        case .bypassLan:
+            addIncluded("0.0.0.0", 0)
+            let lanCidrs: [(String, Int)] = [
+                ("10.0.0.0", 8),
+                ("172.16.0.0", 12),
+                ("192.168.0.0", 16),
+                ("100.64.0.0", 10),
+                ("169.254.0.0", 16),
+                ("127.0.0.0", 8),
+                ("224.0.0.0", 4),
+                ("255.255.255.255", 32),
+            ]
+            for (net, prefix) in lanCidrs where staticEndpoints.contains(net) == false {
+                addExcluded(net, prefix)
+            }
+            for (net, prefix) in SplitRoutingHelper.loadBypassCidrs(region: region) {
+                addExcluded(net, prefix)
+            }
+            // GNB relay/index endpoints must stay on the physical interface.
+            for ip in staticEndpoints {
+                addExcluded(ip, 32)
+            }
+            for r in spec.routes {
+                included.append(NEIPv4Route(destinationAddress: r.destination, subnetMask: r.subnetMask))
+            }
+            addIncluded("198.18.0.53", 32)
+            for dns in spec.dnsServers where GnbIPv4.isValid(dns) {
+                addIncluded(dns, 32)
+            }
+        case .global:
+            addIncluded("0.0.0.0", 0)
+            for ip in staticEndpoints {
+                addExcluded(ip, 32)
+            }
+        }
+
+        ipv4.includedRoutes = included
+        ipv4.excludedRoutes = excluded
         settings.ipv4Settings = ipv4
+
+        if spec.routeMode == .bypassLan {
+            settings.dnsSettings = NEDNSSettings(servers: ["198.18.0.53"])
+        } else if !spec.dnsServers.isEmpty {
+            settings.dnsSettings = NEDNSSettings(servers: spec.dnsServers)
+        }
         return settings
     }
 

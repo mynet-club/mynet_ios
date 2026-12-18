@@ -1,12 +1,21 @@
-.PHONY: all build-lib-host build-lib-ios generate-xcodeproj patch-upstream clean
+.PHONY: all build-lib-host build-lib-ios build-lib-ios-sim build-agent-ios build-agent-ios-sim generate-xcodeproj patch-upstream clean
 
-all: build-lib-ios
+all: build-lib-ios build-agent-ios
 
 build-lib-host:
 	./scripts/build_gnb_ios.sh host
 
 build-lib-ios:
 	./scripts/build_gnb_ios.sh iphoneos
+
+build-lib-ios-sim:
+	./scripts/build_gnb_ios.sh iphonesimulator
+
+build-agent-ios:
+	./scripts/build_agent_ios.sh iphoneos
+
+build-agent-ios-sim:
+	./scripts/build_agent_ios.sh iphonesimulator
 
 generate-xcodeproj:
 	cd gnb_ios && xcodegen generate

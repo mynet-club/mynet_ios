@@ -43,6 +43,21 @@ int gnb_ios_rebind_sockets(void);
  */
 int gnb_ios_get_status_json(char *buf, size_t buf_size);
 
+/*
+ * Writes a compact JSON array of GNB peer status into buf (NUL-terminated).
+ * Each element: {"id","ip","wan_ip","direct","latency_ms","rx","tx","last_seen"}.
+ * Returns number of bytes written (excluding NUL), or negative on error.
+ */
+int gnb_ios_get_peers_json(char *buf, size_t buf_size);
+
+/*
+ * Enables/disables Smart DNS interception on the TUN socketpair.
+ * Virtual DNS IP is fixed at 198.18.0.53; overseas_dns_ip defaults to 1.1.1.1.
+ * `mynet_dns_should_proxy` / `mynet_dns_query_domestic` are provided by the
+ * embedded Go agent archive linked alongside libgnb_ios.a.
+ */
+void gnb_ios_set_smart_dns(int enabled, const char *overseas_dns_ip);
+
 #ifdef __cplusplus
 }
 #endif

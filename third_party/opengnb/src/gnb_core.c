@@ -43,7 +43,7 @@
 #include "gnb_time.h"
 #include "gnb_keys.h"
 #include "gnb_mmap.h"
-#include "gnb_time.h"
+#include "gnb_proxy.h"
 
 #ifdef __UNIX_LIKE_OS__
 void bind_socket_if(gnb_core_t *gnb_core);
@@ -142,6 +142,8 @@ gnb_core_t* gnb_core_create(gnb_conf_t *conf) {
     memcpy(gnb_core->conf, conf, sizeof(gnb_conf_t));
     gnb_core->log = &gnb_core->ctl_block->core_zone->log_ctx_st;
     gnb_log_ctx_init(gnb_core->log);
+    /* 日志就绪后再载 proxy.conf，避免加载成功/失败日志被丢掉 */
+    gnb_proxy_cfg_load(gnb_core, gnb_core->conf->conf_dir);
     gnb_core->ed25519_private_key = gnb_core->ctl_block->core_zone->ed25519_private_key;
     gnb_core->ed25519_public_key  = gnb_core->ctl_block->core_zone->ed25519_public_key;
     gnb_core->index_address_ring.address_list = (gnb_address_list_t *)gnb_core->ctl_block->core_zone->index_address_block;
@@ -249,7 +251,9 @@ gnb_core_t* gnb_core_create(gnb_conf_t *conf) {
     gnb_core->drv = &gnb_tun_drv_netbsd;
 #endif
 
-#if defined(__linux__)
+#if defined(__ANDROID__)
+    gnb_core->drv = &gnb_tun_drv_android;
+#elif defined(__linux__)
     gnb_core->drv = &gnb_tun_drv_linux;
 #endif
 
@@ -660,18 +664,13 @@ void gnb_hot_restart_prepare(gnb_core_t *gnb_core_new,gnb_core_t *gnb_core) {
         memcpy(&new_core_node->udp_sockaddr4, &node->udp_sockaddr4, sizeof(struct sockaddr_in));
         new_core_node->socket6_idx = (node->socket6_idx < gnb_core_new->conf->udp6_socket_num) ? node->socket6_idx : 0;
         new_core_node->socket4_idx = (node->socket4_idx < gnb_core_new->conf->udp4_socket_num) ? node->socket4_idx : 0;
-        //静态地址不需要用旧的数据覆盖
-        //memcpy(&new_core_node->static_address_block, &node->static_address_block, sizeof(new_core_node->static_address_block));
+        memcpy(&new_core_node->static_address_block, &node->static_address_block, sizeof(new_core_node->static_address_block));
         memcpy(&new_core_node->dynamic_address_block, &node->dynamic_address_block, sizeof(new_core_node->dynamic_address_block));
         memcpy(&new_core_node->resolv_address_block, &node->resolv_address_block, sizeof(new_core_node->resolv_address_block));
         memcpy(&new_core_node->push_address_block, &node->push_address_block, sizeof(new_core_node->push_address_block));
         memcpy(&new_core_node->available_address6_list3_block, &node->available_address6_list3_block, sizeof(new_core_node->available_address6_list3_block));
         memcpy(&new_core_node->available_address4_list3_block, &node->available_address4_list3_block, sizeof(new_core_node->available_address4_list3_block));
-        //如果新的配置了删除了 GNB_NODE_STATUS_IPV4_STATIC|GNB_NODE_STATUS_IPV6_STATIC 状态,旧的 GNB_NODE_STATUS_IPV4_STATIC|GNB_NODE_STATUS_IPV6_STATIC 就不要带过来
-        new_core_node->udp_addr_status =  ( new_core_node->udp_addr_status &
-                                            (GNB_NODE_STATUS_IPV4_STATIC|GNB_NODE_STATUS_IPV6_STATIC)) |
-                                            (node->udp_addr_status & ~(GNB_NODE_STATUS_IPV4_STATIC|GNB_NODE_STATUS_IPV6_STATIC)
-                                          );
+        new_core_node->udp_addr_status = node->udp_addr_status;
     }
     GNB_LOG1(gnb_core->log, GNB_LOG_ID_CORE, "===-- GNB Hot Restart Data Restore finish --===\n");
 }

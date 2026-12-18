@@ -41,6 +41,7 @@ typedef struct _gnb_worker_queue_data_t {
 } gnb_worker_queue_data_t;
 
 //这个块不能太大，在嵌入设备上，这里是占用内存的大头
+// 对齐上游 opengnb/opengnb@b6eaa21（512 → 640；push_addr 入队需 548B，post_addr 需 492B）
 #define GNB_NODE_WORKER_QUEUE_BLOCK_SIZE          640
 #define GNB_INDEX_WORKER_QUEUE_BLOCK_SIZE         640
 #define GNB_INDEX_SERVICE_WORKER_QUEUE_BLOCK_SIZE 640

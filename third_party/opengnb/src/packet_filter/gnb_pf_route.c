@@ -19,6 +19,7 @@
 #include "gnb_pf.h"
 #include "gnb_node.h"
 #include "gnb_payload16.h"
+#include "gnb_proxy.h"
 #include "protocol/network_protocol.h"
 
 #define GNB_PAYLOAD_MAX_TTL     0x05
@@ -57,6 +58,7 @@ static void pf_conf_cb(gnb_core_t *gnb_core, gnb_pf_t *pf) {
  * 创建 route_frame ，填充 ip_frame, 得到dst_node
 */
 static int pf_tun_frame_cb(gnb_core_t *gnb_core, gnb_pf_t *pf, gnb_pf_ctx_t *pf_ctx) {
+    gnb_proxy_cfg_reload_if_changed(gnb_core);
     if ( NULL==pf_ctx->fwd_payload ) {
         return GNB_PF_ERROR;
     }
@@ -95,6 +97,42 @@ handle_ip_frame:
         }
         if ( is_same_subnet ) {
             pf_ctx->dst_node = gnb_core->select_fwd_node;
+        }
+    }
+
+    // proxy.conf：route.conf 未命中时，按 group 的 target 选出口节点（下一跳）
+    // server 只放行不选路，避免组播/广播误走 pick 路径
+    if ( NULL == pf_ctx->dst_node && gnb_proxy_is_client() ) {
+        char dst_ip_string[INET6_ADDRSTRLEN];
+        if ( 0x6 == ip_frame_head->version ) {
+            inet_ntop(AF_INET6, &ip6_frame_head->ip6_dst, dst_ip_string, sizeof(dst_ip_string));
+        } else {
+            inet_ntop(AF_INET, &dst_ip_int, dst_ip_string, sizeof(dst_ip_string));
+        }
+        uint32_t src_ip = 0;
+        uint8_t proto = 0;
+        uint16_t src_port = 0, dst_port = 0;
+        uint16_t ip_id = 0;
+        int is_fragment = 0;
+        if (0x4 == ip_frame_head->version) {
+            src_ip = *((uint32_t *)&ip_frame_head->saddr);
+            proto = ip_frame_head->protocol;
+            ip_id = ntohs(ip_frame_head->id);
+            is_fragment = (ntohs(ip_frame_head->off) & 0x3fff) != 0;
+            if ((proto == IPPROTO_TCP || proto == IPPROTO_UDP) &&
+                pf_ctx->ip_frame_size >= (int)(sizeof(struct iphdr) + 4)) {
+                uint16_t *ports = (uint16_t *)((char *)ip_frame_head + (ip_frame_head->ihl * 4));
+                src_port = ntohs(ports[0]);
+                dst_port = ntohs(ports[1]);
+            }
+        }
+        gnb_node_t *exit_node = gnb_proxy_pick_flow(gnb_core, src_ip, dst_ip_int,
+                                                    proto, src_port, dst_port, ip_id, is_fragment);
+        if ( NULL != exit_node ) {
+            pf_ctx->dst_node = exit_node;
+            GNB_LOG3(gnb_core->log, GNB_LOG_ID_PF, "pf_tun_frame_cb proxy on, no route for dst ip %s, use proxy exit node %llu\n", dst_ip_string, exit_node->uuid64);
+        } else {
+            GNB_LOG3(gnb_core->log, GNB_LOG_ID_PF, "pf_tun_frame_cb proxy on, no route for dst ip %s and no usable proxy exit\n", dst_ip_string);
         }
     }
 
@@ -299,12 +337,12 @@ static int pf_inet_frame_cb(gnb_core_t *gnb_core, gnb_pf_t *pf, gnb_pf_ctx_t *pf
         goto finish;
     }
     if ( (GNB_PAYLOAD_SUB_TYPE_IPFRAME_RELAY & pf_ctx->fwd_payload->sub_type) &&
-        ( 0 == route_frame_head->ttl || route_frame_head->ttl > GNB_MAX_NODE_RELAY || payload_data_size < (MIN_ROUTE_FRAME_SIZE+route_frame_head->ttl * sizeof(gnb_uuid_t)) ) ) {
+         ( 0 == route_frame_head->ttl || payload_data_size < (MIN_ROUTE_FRAME_SIZE+route_frame_head->ttl * sizeof(gnb_uuid_t)) ) ) {
         ret = GNB_PF_DROP;
         goto finish;
     }
     pf_ctx->in_ttl = route_frame_head->ttl;
-    if ( route_frame_head->ttl > 0 ) {
+    if ( route_frame_head->ttl > 0) {
         route_frame_head->ttl--;
     }
     if (gnb_core->local_node->uuid64 == pf_ctx->dst_uuid64) {
@@ -452,6 +490,14 @@ finish:
 static int pf_inet_fwd_cb(gnb_core_t *gnb_core, gnb_pf_t *pf, gnb_pf_ctx_t *pf_ctx) {
     if ( GNB_PF_FWD_TUN != pf_ctx->pf_fwd ) {
         return pf_ctx->pf_status;
+    }
+
+    // proxy=1 时本节点不受 route.conf 转发白名单限制
+    if ( gnb_proxy_ingress_open() ) {
+        if ( 1==gnb_core->conf->if_dump ) {
+            GNB_LOG3(gnb_core->log, GNB_LOG_ID_PF, "pf_inet_fwd_cb proxy on, skip the forwarding whitelist of route.conf\n");
+        }
+        goto finish;
     }
     struct iphdr   *ip_frame_head  = (struct iphdr  *)pf_ctx->ip_frame;
     struct ip6_hdr *ip6_frame_head = (struct ip6_hdr*)pf_ctx->ip_frame;

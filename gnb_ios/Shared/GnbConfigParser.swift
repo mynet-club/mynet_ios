@@ -1,170 +1,313 @@
 import Foundation
 
+enum GnbRouteMode: String, CaseIterable {
+    case rule = "rule"
+    case bypassLan = "bypass_lan"
+    case global = "global"
+
+    var title: String {
+        switch self {
+        case .rule: return "仅内网"
+        case .bypassLan: return "智能分流"
+        case .global: return "全局模式"
+        }
+    }
+
+    var summary: String { title }
+
+    func description(region: String) -> String {
+        let geo = region == "international" ? "当地" : "国内"
+        switch self {
+        case .rule:
+            return "仅组网内网段走隧道，日常上网直连，延迟最低"
+        case .bypassLan:
+            return "排除内网与\(geo) IP，国内直连 · 跨境与内网走出口"
+        case .global:
+            return "全部流量及出口 DNS 经选定的代理出口转发"
+        }
+    }
+
+    static func from(_ wire: String?) -> GnbRouteMode {
+        switch (wire ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "bypass_lan", "smart", "proxy_split": return .bypassLan
+        case "global", "all": return .global
+        default: return .rule
+        }
+    }
+}
+
+enum GnbIPv4 {
+    static func parse(_ ip: String) -> UInt32? {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, let v = UInt32(p), v <= 255 else { return nil }
+            value = (value << 8) | v
+        }
+        return value
+    }
+
+    static func isValid(_ ip: String) -> Bool {
+        parse(ip) != nil
+    }
+
+    static func string(_ value: UInt32) -> String {
+        "\((value >> 24) & 0xFF).\((value >> 16) & 0xFF).\((value >> 8) & 0xFF).\(value & 0xFF)"
+    }
+
+    static func prefixToMask(_ prefix: Int) -> String {
+        let p = max(0, min(32, prefix))
+        let mask: UInt32 = p == 0 ? 0 : (0xFFFFFFFF << UInt32(32 - p))
+        return string(mask)
+    }
+
+    static func netmaskToPrefix(_ mask: String) -> Int? {
+        let trimmed = mask.trimmingCharacters(in: .whitespaces)
+        if let n = Int(trimmed), n >= 0, n <= 32 { return n }
+        guard let v = parse(trimmed) else { return nil }
+        var bits = 0
+        var x = v
+        while x != 0 {
+            bits += Int(x & 1)
+            x >>= 1
+        }
+        return bits
+    }
+
+    static func maskNetwork(ip: String, prefix: Int) -> String? {
+        guard let v = parse(ip) else { return nil }
+        let p = max(0, min(32, prefix))
+        let mask: UInt32 = p == 0 ? 0 : (0xFFFFFFFF << UInt32(32 - p))
+        return string(v & mask)
+    }
+
+    static func toGnbIpv6(_ ipv4: String) -> String? {
+        guard let v = parse(ipv4) else { return nil }
+        let hi = (v >> 16) & 0xFFFF
+        let lo = v & 0xFFFF
+        return String(format: "64:ff9b::%x:%x", hi, lo)
+    }
+}
+
 struct GnbRouteEntry: Hashable {
     let destination: String
     let subnetMask: String
 }
 
-struct GnbTunnelConfig {
-    let localNodeId: UInt64
-    let ipv4Address: String
-    let ipv4SubnetMask: String
+struct GnbTunSpec {
+    let nodeId: UInt64
+    let localIpv4: String
+    let ipv4PrefixLength: Int
     let mtu: Int
-    let includedIPv4Routes: [GnbRouteEntry]
+    let routes: [GnbRouteEntry]
+    let routeMode: GnbRouteMode
+    let enableIpv6Route: Bool
+    let dnsServers: [String]
+    let allowedApps: [String]
+    let disallowedApps: [String]
+    let hasDefaultGatewayInRouteConf: Bool
+    let hasProxyExitInProxyConf: Bool
     let excludedIPv4Addresses: [String]
+
+    var ipv4SubnetMask: String { GnbIPv4.prefixToMask(ipv4PrefixLength) }
 }
 
 enum GnbConfigError: LocalizedError {
     case missingFile(String)
     case missingNodeId
     case missingLocalRoute(UInt64)
-    case missingSecurityKeys
+    case missingSecurityKeys(URL)
+    case invalidConfig(String)
 
     var errorDescription: String? {
         switch self {
         case .missingFile(let name):
-            return "Missing required config file: \(name)"
+            return "缺少配置文件: \(name)"
         case .missingNodeId:
-            return "node.conf does not specify a valid 'nodeid'"
+            return "node.conf 未配置有效的 nodeid"
         case .missingLocalRoute(let id):
-            return "route.conf does not contain an entry for local nodeid \(id)"
-        case .missingSecurityKeys:
-            return "security/ directory is missing private/public key files"
+            return "route.conf 中未找到本机节点 \(id) 的地址条目"
+        case .missingSecurityKeys(let url):
+            return "缺少节点私钥: security/\(url.lastPathComponent)（请重新绑定设备）"
+        case .invalidConfig(let msg):
+            return msg
         }
     }
 }
 
 enum GnbConfigParser {
-    static func parseAndValidate(confDir: URL) throws -> GnbTunnelConfig {
+    static let defaultCleanDns = ["1.1.1.1", "8.8.8.8"]
+    static let vpnConfNames = ["ios_vpn.conf", "android_vpn.conf"]
+
+    static func parseAndValidate(confDir: URL, modeOverride: GnbRouteMode? = nil) throws -> GnbTunSpec {
         let fm = FileManager.default
-        let nodeConfURL = confDir.appendingPathComponent("node.conf")
-        let routeConfURL = confDir.appendingPathComponent("route.conf")
-        let addressConfURL = confDir.appendingPathComponent("address.conf")
-        let securityDirURL = confDir.appendingPathComponent("security", isDirectory: true)
+        let nodeConf = confDir.appendingPathComponent("node.conf")
+        let routeConf = confDir.appendingPathComponent("route.conf")
+        let addressConf = confDir.appendingPathComponent("address.conf")
 
-        guard fm.fileExists(atPath: nodeConfURL.path) else { throw GnbConfigError.missingFile("node.conf") }
-        guard fm.fileExists(atPath: routeConfURL.path) else { throw GnbConfigError.missingFile("route.conf") }
-        guard fm.fileExists(atPath: addressConfURL.path) else { throw GnbConfigError.missingFile("address.conf") }
+        guard fm.fileExists(atPath: nodeConf.path) else { throw GnbConfigError.missingFile("node.conf") }
+        guard fm.fileExists(atPath: routeConf.path) else { throw GnbConfigError.missingFile("route.conf") }
+        guard fm.fileExists(atPath: addressConf.path) else { throw GnbConfigError.missingFile("address.conf") }
 
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: securityDirURL.path, isDirectory: &isDir), isDir.boolValue else {
-            throw GnbConfigError.missingSecurityKeys
-        }
-
-        // 1. Parse node.conf
-        let nodeText = try String(contentsOf: nodeConfURL, encoding: .utf8)
+        let nodeText = (try? String(contentsOf: nodeConf, encoding: .utf8)) ?? ""
         var nodeId: UInt64?
         var mtu = 1280
-
-        for rawLine in nodeText.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        for raw in nodeText.components(separatedBy: .newlines) {
+            let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if line.isEmpty { continue }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard parts.count >= 2 else { continue }
-            let key = String(parts[0])
-            let val = String(parts[1])
-            if key == "nodeid" {
-                nodeId = UInt64(val)
-            } else if key == "mtu", let parsedMtu = Int(val), parsedMtu >= 576 && parsedMtu <= 1500 {
-                mtu = parsedMtu
+            if parts[0] == "nodeid" {
+                nodeId = UInt64(parts[1])
+            } else if parts[0] == "mtu", let v = Int(parts[1]), v >= 576, v <= 1500 {
+                mtu = v
             }
         }
+        guard let resolvedId = nodeId else { throw GnbConfigError.missingNodeId }
 
-        guard let localId = nodeId else {
-            throw GnbConfigError.missingNodeId
-        }
+        let privKey = confDir.appendingPathComponent("security/\(resolvedId).private")
+        guard fm.fileExists(atPath: privKey.path) else { throw GnbConfigError.missingSecurityKeys(privKey) }
 
-        // 2. Parse route.conf (format: nodeid|ip|mask or nodeid/ip/mask)
-        let routeText = try String(contentsOf: routeConfURL, encoding: .utf8)
-        var localIP: String?
-        var localMask: String?
-        var routes: Set<GnbRouteEntry> = []
-
-        for rawLine in routeText.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+        let routeText = (try? String(contentsOf: routeConf, encoding: .utf8)) ?? ""
+        var localIpv4: String?
+        var localPrefix = 32
+        var hasDefaultGw = false
+        var extraRoutes = Set<GnbRouteEntry>()
+        for raw in routeText.components(separatedBy: .newlines) {
+            let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if line.isEmpty { continue }
             let sep: Character = line.contains("|") ? "|" : "/"
-            let cols = line.split(separator: sep).map { String($0).trimmingCharacters(in: .whitespaces) }
-            guard cols.count >= 3 else { continue }
-
-            if let entryId = UInt64(cols[0]) {
-                let ip = cols[1]
-                let mask = cols[2]
-                // Upstream semantics (gnb_conf_file.c load_route_config): an entry whose
-                // last octet is non-zero is the node's host tun address; zero is a
-                // routed subnet via that node. First host-style entry wins.
-                if entryId == localId && localIP == nil && isHostStyleIPv4(ip) {
-                    localIP = ip
-                    localMask = mask
+            let fields = line.split(separator: sep).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard fields.count >= 3, let rowId = UInt64(fields[0]) else { continue }
+            let ip = fields[1]
+            let mask = fields[2]
+            guard let prefix = GnbIPv4.netmaskToPrefix(mask) else { continue }
+            if rowId == resolvedId {
+                localIpv4 = ip
+                localPrefix = prefix
+            } else if GnbIPv4.isValid(ip) {
+                if ip == "0.0.0.0" && prefix == 0 {
+                    hasDefaultGw = true
+                } else if prefix >= 1 && prefix <= 32, let net = GnbIPv4.maskNetwork(ip: ip, prefix: prefix) {
+                    extraRoutes.insert(GnbRouteEntry(destination: net, subnetMask: GnbIPv4.prefixToMask(prefix)))
                 }
-                if let network = maskIPv4(ip: ip, mask: mask) {
-                    // Never install a default route: capturing 0.0.0.0/0 would route
-                    // GNB's own UDP relay/index traffic into the tunnel (loop).
-                    if mask != "0.0.0.0" {
-                        routes.insert(GnbRouteEntry(destination: network, subnetMask: mask))
+            }
+        }
+        guard let resolvedIpv4 = localIpv4, localPrefix >= 0, localPrefix <= 32 else {
+            throw GnbConfigError.missingLocalRoute(resolvedId)
+        }
+        let localSubnetNet = GnbIPv4.maskNetwork(ip: resolvedIpv4, prefix: localPrefix) ?? resolvedIpv4
+        let localSubnet = GnbRouteEntry(destination: localSubnetNet, subnetMask: GnbIPv4.prefixToMask(localPrefix))
+        var allRoutes = [localSubnet]
+        allRoutes.append(contentsOf: extraRoutes.filter { $0 != localSubnet }.sorted { $0.destination < $1.destination })
+
+        var fileMode: GnbRouteMode = .rule
+        var enableIpv6Route = false
+        var dnsList: [String] = []
+        var allowedApps: [String] = []
+        var disallowedApps: [String] = []
+        var vpnConfText: String?
+        for name in vpnConfNames {
+            let url = confDir.appendingPathComponent(name)
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                vpnConfText = text
+                break
+            }
+        }
+        if let text = vpnConfText {
+            for raw in text.components(separatedBy: .newlines) {
+                let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if line.isEmpty { continue }
+                guard let eq = line.firstIndex(where: { $0 == "=" || $0 == " " || $0 == "\t" }) else { continue }
+                let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                switch key {
+                case "mode":
+                    fileMode = GnbRouteMode.from(value)
+                case "ipv6_route":
+                    enableIpv6Route = ["on", "true", "1", "yes"].contains(value.lowercased())
+                case "dns":
+                    for t in value.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init) where GnbIPv4.isValid(t) {
+                        if !dnsList.contains(t) { dnsList.append(t) }
                     }
+                case "allowed_apps":
+                    for t in value.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init) where !t.isEmpty {
+                        if !allowedApps.contains(t) { allowedApps.append(t) }
+                    }
+                case "disallowed_apps":
+                    for t in value.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init) where !t.isEmpty {
+                        if !disallowedApps.contains(t) { disallowedApps.append(t) }
+                    }
+                default:
+                    break
                 }
             }
         }
-
-        guard let ipv4 = localIP, let mask = localMask else {
-            throw GnbConfigError.missingLocalRoute(localId)
-        }
-        // An empty includedRoutes array is ambiguous on iOS (may fall back to the
-        // default route and capture everything). Never hand it to the tunnel.
-        guard !routes.isEmpty else {
-            throw GnbConfigError.missingLocalRoute(localId)
+        if !allowedApps.isEmpty && !disallowedApps.isEmpty {
+            throw GnbConfigError.invalidConfig("vpn 配置不能同时指定 allowed_apps 与 disallowed_apps")
         }
 
-        // 3. Parse address.conf to collect static IPv4 endpoints for excludedRoutes
-        let addrText = try String(contentsOf: addressConfURL, encoding: .utf8)
-        var excluded: Set<String> = []
-        for rawLine in addrText.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+        let resolvedMode = modeOverride ?? fileMode
+        let hasProxyExit = parseHasProxyExit(confDir.appendingPathComponent("proxy.conf"))
+        let resolvedDns: [String]
+        if !dnsList.isEmpty {
+            resolvedDns = dnsList
+        } else if resolvedMode == .global || resolvedMode == .bypassLan || hasProxyExit {
+            resolvedDns = defaultCleanDns
+        } else {
+            resolvedDns = []
+        }
+
+        var excluded: [String] = []
+        let addrText = (try? String(contentsOf: addressConf, encoding: .utf8)) ?? ""
+        for raw in addrText.components(separatedBy: .newlines) {
+            let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if line.isEmpty { continue }
             let sep: Character = line.contains("|") ? "|" : "/"
-            let cols = line.split(separator: sep).map { String($0).trimmingCharacters(in: .whitespaces) }
+            let cols = line.split(separator: sep).map { $0.trimmingCharacters(in: .whitespaces) }
             guard cols.count >= 4 else { continue }
             let host = cols[2]
-            if isIPv4Literal(host) {
-                excluded.insert(host)
+            if GnbIPv4.isValid(host) && !excluded.contains(host) {
+                excluded.append(host)
             }
         }
 
-        return GnbTunnelConfig(
-            localNodeId: localId,
-            ipv4Address: ipv4,
-            ipv4SubnetMask: mask,
+        return GnbTunSpec(
+            nodeId: resolvedId,
+            localIpv4: resolvedIpv4,
+            ipv4PrefixLength: localPrefix,
             mtu: mtu,
-            includedIPv4Routes: Array(routes),
-            excludedIPv4Addresses: Array(excluded)
+            routes: allRoutes,
+            routeMode: resolvedMode,
+            enableIpv6Route: enableIpv6Route,
+            dnsServers: resolvedDns,
+            allowedApps: allowedApps,
+            disallowedApps: disallowedApps,
+            hasDefaultGatewayInRouteConf: hasDefaultGw,
+            hasProxyExitInProxyConf: hasProxyExit,
+            excludedIPv4Addresses: excluded
         )
     }
 
-    private static func isIPv4Literal(_ s: String) -> Bool {
-        var addr = in_addr()
-        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
-    }
-
-    private static func isHostStyleIPv4(_ s: String) -> Bool {
-        guard isIPv4Literal(s), let lastOctet = s.split(separator: ".").last, let v = UInt8(lastOctet) else {
-            return false
+    static func parseHasProxyExit(_ proxyConf: URL) -> Bool {
+        guard let text = try? String(contentsOf: proxyConf, encoding: .utf8) else { return false }
+        var proxyOn = false
+        var hasExit = false
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if line.isEmpty { continue }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard parts.count >= 2 else { continue }
+            switch parts[0].lowercased() {
+            case "proxy":
+                proxyOn = ["on", "1", "true", "yes"].contains(parts[1].lowercased())
+            case "exit":
+                if !parts[1].trimmingCharacters(in: .whitespaces).isEmpty { hasExit = true }
+            default:
+                break
+            }
         }
-        return v != 0
-    }
-
-    private static func maskIPv4(ip: String, mask: String) -> String? {
-        var ipAddr = in_addr()
-        var maskAddr = in_addr()
-        guard ip.withCString({ inet_pton(AF_INET, $0, &ipAddr) == 1 }),
-              mask.withCString({ inet_pton(AF_INET, $0, &maskAddr) == 1 }) else {
-            return nil
-        }
-        var netAddr = in_addr(s_addr: ipAddr.s_addr & maskAddr.s_addr)
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &netAddr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-            return nil
-        }
-        return String(cString: buf)
+        return proxyOn && hasExit
     }
 }

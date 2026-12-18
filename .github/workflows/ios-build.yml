@@ -22,10 +22,32 @@ jobs:
     runs-on: macos-15
     env:
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
+    defaults:
+      run:
+        # agent_bridge/go.mod replaces ../../mynet_agent, so the repo must live one
+        # level beside mynet_agent (see checkout steps below).
+        working-directory: src/mynet_ios
 
     steps:
-      - name: Checkout repository
+      - name: Checkout mynet_ios
         uses: actions/checkout@v4
+        with:
+          path: src/mynet_ios
+
+      - name: Checkout mynet_agent (agent_bridge dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_agent
+          path: src/mynet_agent
+          # If mynet_agent is private, set the MYNET_AGENT_TOKEN repo secret to a
+          # token with read access to mynet-club/mynet_agent.
+          token: ${{ secrets.MYNET_AGENT_TOKEN || github.token }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: src/mynet_ios/agent_bridge/go.sum
 
       - name: Inspect Xcode & iOS SDK
         run: |
@@ -34,19 +56,30 @@ jobs:
 
       - name: Build libgnb_ios.a with genuine iPhoneOS SDK
         run: |
-          chmod +x scripts/build_gnb_ios.sh
+          chmod +x scripts/build_gnb_ios.sh scripts/build_agent_ios.sh
           make build-lib-ios
           lipo -info dist/ios-arm64/libgnb_ios.a
           otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | head -n 12
 
-      - name: Upload libgnb_ios.a artifact
+      - name: Run agent_bridge tests
+        working-directory: src/mynet_ios/agent_bridge
+        run: go test ./...
+
+      - name: Build libmynet_agent.a (embedded Go agent, iphoneos/arm64)
+        run: |
+          make build-agent-ios
+          lipo -info dist/ios-arm64/libmynet_agent.a
+
+      - name: Upload native library artifacts
         uses: actions/upload-artifact@v4
         with:
           name: libgnb_ios-arm64
           path: |
-            dist/ios-arm64/libgnb_ios.a
-            dist/ios-arm64/gnb_ios_bridge.h
-            patches/opengnb_ios_driver.patch
+            src/mynet_ios/dist/ios-arm64/libgnb_ios.a
+            src/mynet_ios/dist/ios-arm64/gnb_ios_bridge.h
+            src/mynet_ios/dist/ios-arm64/libmynet_agent.a
+            src/mynet_ios/dist/ios-arm64/libmynet_agent.h
+            src/mynet_ios/patches/opengnb_ios_driver.patch
           retention-days: 14
 
       - name: Install XcodeGen & generate gnb_ios.xcodeproj

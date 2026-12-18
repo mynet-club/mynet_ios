@@ -38,12 +38,13 @@ case "${MODE}" in
     OBJ_DIR="${ROOT_DIR}/build/ios-arm64"
     ;;
   iphonesimulator)
+    SIM_ARCH="${SIM_ARCH:-$(uname -m)}"
     SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
     CC="$(xcrun --sdk iphonesimulator --find clang)"
     AR="$(xcrun --sdk iphonesimulator --find ar)"
-    ARCH_FLAGS="-arch arm64 -isysroot ${SDK_PATH} -mios-simulator-version-min=15.0"
-    OUT_DIR="${ROOT_DIR}/dist/ios-sim-arm64"
-    OBJ_DIR="${ROOT_DIR}/build/ios-sim-arm64"
+    ARCH_FLAGS="-arch ${SIM_ARCH} -isysroot ${SDK_PATH} -mios-simulator-version-min=15.0"
+    OUT_DIR="${ROOT_DIR}/dist/ios-sim-${SIM_ARCH}"
+    OBJ_DIR="${ROOT_DIR}/build/ios-sim-${SIM_ARCH}"
     ;;
   host)
     CC="clang"
@@ -121,6 +122,7 @@ SOURCES=(
   # GNB core (excluding cli/gnb.c, gnb_daemon.c, gnb_drv_darwin.c, unix_platform.c fork)
   "${GNB_DIR}/src/gnb_argv.c"
   "${GNB_DIR}/src/gnb_core.c"
+  "${GNB_DIR}/src/gnb_proxy.c"
   "${GNB_DIR}/src/gnb_worker.c"
   "${GNB_DIR}/src/gnb_ctl_block.c"
   "${GNB_DIR}/src/gnb_address.c"

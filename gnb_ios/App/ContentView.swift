@@ -1,68 +1,172 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var tunnel = TunnelManager()
+    @StateObject private var model = AppModel()
+    @State private var scannerVisible = false
+
+    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        NavigationView {
-            VStack(alignment: .leading, spacing: 14) {
-                GroupBox("配置状态 (App Group)") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(tunnel.configSummary)
-                            .font(.caption.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack {
-                            Button("从「文件」同步 conf/") {
-                                tunnel.syncFromDocumentsFolder()
-                            }
-                            .buttonStyle(.bordered)
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                HeaderView(model: model, onScan: { model.showScanner = true })
+                tabContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Palette.bg)
+                BottomNav(model: model)
+            }
+            .background(Palette.bg.ignoresSafeArea())
 
-                            Button("刷新校验") {
-                                tunnel.refreshConfigSummary()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
+            if let toast = model.toastText {
+                ToastBanner(text: toast)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 86)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .preferredColorScheme(.light)
+        .onReceive(ticker) { _ in
+            model.tick()
+            if model.activeTab == 2 && model.settingsSubTab == 6 {
+                model.refreshLogText()
+            }
+        }
+        .sheet(item: $model.sheet) { sheet in
+            SheetHost(model: model, sheet: sheet)
+        }
+        .fullScreenCover(isPresented: $model.showScanner) {
+            QRScannerView(
+                onFound: { code in
+                    model.showScanner = false
+                    model.scannedToken = code
+                    model.tokenResult = ""
+                    model.switchSettingsSubTab(1)
+                    model.showToast("扫码成功，已填入配对信息")
+                },
+                onCancel: { model.showScanner = false }
+            )
+        }
+        .alert(item: $model.confirm) { req in
+            if req.destructive {
+                return Alert(
+                    title: Text(req.title),
+                    message: Text(req.message),
+                    primaryButton: .destructive(Text(req.confirmTitle)) { req.onConfirm() },
+                    secondaryButton: .cancel(Text(req.cancelTitle))
+                )
+            }
+            return Alert(
+                title: Text(req.title),
+                message: Text(req.message),
+                primaryButton: .default(Text(req.confirmTitle)) { req.onConfirm() },
+                secondaryButton: .cancel(Text(req.cancelTitle))
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        switch model.activeTab {
+        case 0: ConnectTab(model: model)
+        case 1: NodesTab(model: model)
+        default: SettingsTab(model: model)
+        }
+    }
+}
+
+struct HeaderView: View {
+    @ObservedObject var model: AppModel
+    let onScan: () -> Void
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Palette.headerTop, Palette.headerBottom],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .ignoresSafeArea(edges: .top)
+
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(colors: [Palette.blue, Palette.blueDark], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .frame(width: 36, height: 36)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("MyNet")
+                        .font(.system(size: 18.5, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("私人加密组网")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Palette.textMuted)
                 }
 
-                GroupBox("隧道控制") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(tunnel.statusSummary)
-                            .font(.caption.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 6)
 
-                        HStack {
-                            Button(tunnel.vpnStatus == .connected || tunnel.vpnStatus == .connecting ? "Stop GNB" : "Start GNB") {
-                                tunnel.toggleTunnel()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(tunnel.vpnStatus == .connected ? .red : .blue)
-
-                            Button("Rebind UDP") {
-                                tunnel.sendRebind()
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(tunnel.vpnStatus != .connected)
-                        }
-
-                        if let err = tunnel.lastError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                        }
+                if model.running && !model.virtualIp.isEmpty {
+                    Button(action: { model.copyToClipboard(model.virtualIp) }) {
+                        Text("● \(model.virtualIp)")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: "#86EFAC"))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: "#14532D")))
                     }
+                    .buttonStyle(.plain)
                 }
 
-                GroupBox("std.log (tail)") {
-                    ScrollView {
-                        Text(tunnel.logTail.isEmpty ? "(暂无日志)" : tunnel.logTail)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onScan) {
+                    Text("扫码")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.blue))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct BottomNav: View {
+    @ObservedObject var model: AppModel
+
+    private let tabs = ["连接", "节点", "设置"]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DividerLine(color: Palette.border)
+            HStack(spacing: 8) {
+                ForEach(0..<tabs.count, id: \.self) { i in
+                    let selected = model.activeTab == i
+                    Button(action: { model.selectTab(i) }) {
+                        Text(tabs[i])
+                            .font(.system(size: 13.5, weight: selected ? .bold : .regular))
+                            .foregroundColor(selected ? Palette.blueDark : Palette.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(selected ? Palette.blueSoft : Color.clear)
+                            )
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding()
-            .navigationTitle("GNB iOS PoC")
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
         }
+        .background(Palette.card.ignoresSafeArea(edges: .bottom))
     }
 }

@@ -1,16 +1,92 @@
 import Foundation
 
+struct PeerInfo: Identifiable, Equatable {
+    let id: String
+    var ip: String
+    var wanIp: String
+    var direct: Bool
+    var latencyMs: Int
+    var rx: UInt64
+    var tx: UInt64
+    var lastSeen: UInt64
+
+    var online: Bool { direct || latencyMs > 0 }
+}
+
 enum GnbIPCCommand: String {
     case status = "STATUS"
+    case peers = "PEERS"
     case rebind = "REBIND"
+    case dnsReload = "DNS_RELOAD"
+    case dnsRefresh = "DNS_REFRESH"
+}
+
+enum GnbTunnelOptions {
+    static let confDir = "confDir"
+    static let mode = "mode"
+    static let gateway = "gateway"
+    static let deviceName = "deviceName"
 }
 
 struct GnbStatusPayload: Codable {
-    let running: Bool
-    let uuid: UInt64?
-    let ip4: String?
-    let peersOnline: UInt64?
-    let peersTotal: UInt64?
-    let rxBytes: UInt64?
-    let txBytes: UInt64?
+    var running: Bool
+    var uuid: UInt64?
+    var ip4: String?
+    var peersOnline: UInt64?
+    var peersTotal: UInt64?
+    var rxBytes: UInt64?
+    var txBytes: UInt64?
+    var startedAt: Int64?
+    var mode: String?
+    var proxyEnabled: Bool?
+    var proxyClient: Bool?
+    var smartDns: Bool?
+}
+
+enum GnbStatusStore {
+    static func readStatus() -> GnbStatusPayload? {
+        guard let data = try? Data(contentsOf: AppGroupPaths.statusJSONURL) else { return nil }
+        return try? JSONDecoder().decode(GnbStatusPayload.self, from: data)
+    }
+
+    static func readPeers() -> [PeerInfo] {
+        guard let data = try? Data(contentsOf: AppGroupPaths.peersJSONURL),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { obj in
+            guard let id = obj["id"] as? String, !id.isEmpty else { return nil }
+            return PeerInfo(
+                id: id,
+                ip: (obj["ip"] as? String) ?? "",
+                wanIp: (obj["wan_ip"] as? String) ?? "",
+                direct: (obj["direct"] as? Bool) ?? false,
+                latencyMs: (obj["latency_ms"] as? NSNumber)?.intValue ?? 0,
+                rx: UInt64(max(0, (obj["rx"] as? NSNumber)?.int64Value ?? 0)),
+                tx: UInt64(max(0, (obj["tx"] as? NSNumber)?.int64Value ?? 0)),
+                lastSeen: UInt64(max(0, (obj["last_seen"] as? NSNumber)?.int64Value ?? 0))
+            )
+        }
+    }
+
+    static func writeStatus(_ payload: GnbStatusPayload) {
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(payload) {
+            try? data.write(to: AppGroupPaths.statusJSONURL, options: .atomic)
+        }
+    }
+
+    static func writeLastError(_ message: String) {
+        try? message.data(using: .utf8)?.write(to: AppGroupPaths.lastErrorURL, options: .atomic)
+    }
+
+    static func clearLastError() {
+        try? FileManager.default.removeItem(at: AppGroupPaths.lastErrorURL)
+    }
+
+    static func readLastError() -> String {
+        guard let data = try? Data(contentsOf: AppGroupPaths.lastErrorURL),
+              let s = String(data: data, encoding: .utf8) else { return "" }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }

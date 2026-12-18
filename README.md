@@ -1,59 +1,56 @@
 # mynet_ios
 
-MyNet iOS 客户端仓库。当前处于 **Phase 1（`gnb_ios`）**，聚焦验证 `NEPacketTunnelProvider` + OpenGNB C 内核在真机上的连通性、Wi-Fi ↔ 5G 切换、息屏保活与 50 MB Jetsam 内存稳定性。
+MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extension（`NEPacketTunnelProvider`）+ OpenGNB C 内核 + 内嵌 Go agent（`mynet_agent`），功能对齐 Android 端。
 
-## 上游基线与 PR 策略
+## 架构概览
 
-- **基线来源**：上游官方 [opengnb/opengnb](https://github.com/opengnb/opengnb) **v1.6.9**（commit `4948ca6`，位于 `third_party/opengnb/`）。
-- **最小侵入原则**：仅在 `third_party/opengnb/src/gnb_tun_drv.h` 与 `src/gnb_core.c` 增加 `#if defined(GNB_IOS_BUILD) || (defined(__APPLE__) && TARGET_OS_IPHONE)` 驱动绑定分支；iOS TUN 驱动（`native/gnb_drv_ios.c`）与桥接层（`native/gnb_ios_bridge.c`）均独立维护，方便真机验证后直接执行 `make patch-upstream` 导出纯净补丁回馈上游。
+- **主 App（`club.mynet.gnb`）**：SwiftUI 界面（连接 / 节点 / 设置），通过内嵌 `libmynet_agent.a` 启动进程内 Go agent 与本机 localapi（`http://127.0.0.1:8096`），读取 App Group 中扩展写入的隧道状态与对端列表；负责登录、设备认领、网关切换、代理出口策略、DNS / 域名规则、配置同步等控制面操作。
+- **PacketTunnel 扩展（`club.mynet.gnb.tunnel`）**：`startTunnel` 启动内嵌 Go agent（复用扩展进程内 agent）并加载 `libgnb_ios.a`（OpenGNB v1.6.9 iOS 驱动 + `gnb_proxy`），按 `ios_vpn.conf` / `android_vpn.conf` 的 `mode`（`rule` / `bypass_lan` / `global`）构建 `NEIPv4Settings` 路由、排除段与 DNS 设置，运行期间每 2 秒写一次 `run/status.json`、`run/peers.json`，并上报流量/在线数给 agent；支持 app 消息 IPC（`STATUS` / `PEERS` / `REBIND` / `DNS_RELOAD` / `DNS_REFRESH`）。
+- **合规 TUN 桥接**：采用 `NEPacketTunnelFlow`（`readPackets` / `writePackets`）+ `socketpair(AF_UNIX, SOCK_DGRAM)` 桥接给 `gnb_drv_ios.c`，100% 公开 API，无 4 字节 Darwin `utun` PI 头。
+- **智能 DNS**：虚拟 IP `198.18.0.53` 拦截 DNS，国内域名直连 223.5.5.5 / 119.29.29.29，海外/代理域名走出口 DNS（默认 1.1.1.1, 8.8.8.8）；支持自定义强制出口/直连域名热生效、云端基线刷新；内嵌 `chinaip.txt` / `interip.txt` 供 `bypass_lan` 排除，24 小时自动刷新。
+- **50 MB Jetsam 内存裁剪**：硬编码锁定 `--index-service-worker=off`、`--pf-worker=0`、`--memory=tiny`、`--node-worker-queue=255`、`--index-worker-queue=255`、`--zip-level=0`。
+- **App Group 共享容器（`group.club.mynet.ios`，模拟器/无 entitlement 时回退 `Library/Application Support/mynet_group`）**：
+  - `<container>/mynet/`：agent home（`conf/`、`var/bundle.json`、`var/proxy/`、`logs/`、`conf/local/custom_*_domains.txt`）
+  - `<container>/conf/`、`<container>/run/`：隧道配置与运行时文件（`node.conf`、`route.conf`、`address.conf`、`security/`、`status.json`、`peers.json`、`last_error.txt`、`logs/std.log`）
 
-## 架构要点（Phase 1）
+### iOS 平台限制
 
-- **合规 TUN 桥接（方案 A）**：采用 `NEPacketTunnelFlow`（`readPackets` / `writePackets`）+ `socketpair(AF_UNIX, SOCK_DGRAM)` 桥接给 `gnb_drv_ios.c`，100% 公开 API，无 4 字节 Darwin `utun` PI 头。
-- **50 MB Jetsam 内存裁剪**：硬编码锁定 `--index-service-worker=off`、`--pf-worker=0`、`--memory=tiny`、`--node-worker-queue=255`、`--index-worker-queue=255`、`--zip-level=0`，将 Extension 总物理内存压至 ~12–18 MB。
-- **App Group 共享容器（`group.club.mynet.ios`）**：
-  - `<AppGroup>/conf/`：静态配置（主 App 开启 `UIFileSharingEnabled`，通过 Finder USB 或 iOS「文件」App 导入后一键同步到此目录）
-  - `<AppGroup>/run/`：运行时文件（`gnb.map`、`gnb.pid`、`node_cache.dump`、`logs/std.log`、`status.txt`）
+- 系统不支持按应用 VPN 分流（无 Android `addAllowedApplication` / `addDisallowedApplication` 等价能力），应用分流设置仅保存偏好，隧道作用于全部流量。
+- 真机安装需要付费 Apple Developer 账号（`NetworkExtension` + `App Groups` entitlement）并填写 `DEVELOPMENT_TEAM`；模拟器可完成 UI / agent / 配置逻辑验证，但无法验证真实网络隧道。
 
-## 本地构建前置条件
+## 构建
 
-1. **付费 Apple Developer 账号（$99/年）**：`NetworkExtension`（`packet-tunnel-provider`）与 `App Groups` 不支持免费 Personal Team 真机签名。
-2. **C 静态库交叉编译在编译机 192.168.100.20**（本机不装 Xcode）：`.20` 上 Debian clang 以 `-target arm64-apple-ios15.0` + osxcross SDK sysroot 直出 `dist/ios-arm64/libgnb_ios.a`，`scripts/build_gnb_ios.sh iphoneos` 无 `xcrun` 时自动走该模式（可用 `IOS_SDK_PATH` 指定 sysroot）。
-3. **XcodeGen**（生成 `.xcodeproj`，可在任意 macOS 上跑）：`brew install xcodegen`。
-4. **真机签名/安装时才需要 Xcode**（或 `xcodebuild`）：仅在最后一步填 `DEVELOPMENT_TEAM` 后构建上机。
+### 依赖产物
 
-## 常用命令
+1. `dist/ios-arm64/libgnb_ios.a`（及模拟器 `dist/ios-sim-<arch>/libgnb_ios.a`）：`./scripts/build_gnb_ios.sh iphoneos|iphonesimulator`；无本机 iOS SDK 时可交叉编译（见脚本 `IOS_SDK_PATH`）。
+2. `dist/ios-arm64/libmynet_agent.a`（及模拟器目录）：`./scripts/build_agent_ios.sh iphoneos|iphonesimulator`，需要 Go 1.24+（`GO_BIN=/path/to/go`）与 Xcode SDK；依赖同级仓库 `../mynet_agent`（`agent_bridge/go.mod` replace）。
+3. 真机签名需要 Xcode 与付费 Apple Developer 账号。首次构建前用 `brew install xcodegen` 安装 XcodeGen，再执行 `make generate-xcodeproj` 生成工程。
+
+### 常用命令
 
 ```bash
-# 1. 本机 macOS Clang 编译自检（无需完整 Xcode，验证 C 内核与桥接层零报错）
-make build-lib-host
-
-# 2. 编译真机 arm64 静态库 dist/ios-arm64/libgnb_ios.a（在 .20 上执行；本机有 Xcode 时也可本地跑）
-rsync -a --exclude '.git' native scripts Makefile third_party root@192.168.100.20:/opt/build-gnb-ios/
-ssh root@192.168.100.20 'cd /opt/build-gnb-ios && ./scripts/build_gnb_ios.sh iphoneos'
-rsync -a root@192.168.100.20:/opt/build-gnb-ios/dist/ios-arm64 dist/
-
-# 3. 生成 Xcode 工程并打开真机签名调试（需 XcodeGen + 填写 DEVELOPMENT_TEAM）
+# 模拟器产物 + 编译运行（本机 Xcode）
+# 保留默认签名（无需 DEVELOPMENT_TEAM），模拟器才能解析 App Group 共享容器；
+# 传 CODE_SIGNING_ALLOWED=NO 时 App / 扩展会回退到各自进程的 Library/Application Support/mynet_group。
+make build-lib-ios-sim build-agent-ios-sim
 make generate-xcodeproj
+xcodebuild -project gnb_ios/gnb_ios.xcodeproj -scheme gnb_ios \
+  -destination 'platform=iOS Simulator,name=iPhone 16' \
+  -derivedDataPath build/xcode-derived build
 
-# 4. 导出对标上游 opengnb@4948ca6 的纯净 iOS 补丁
+# 真机 arm64 产物
+make build-lib-ios build-agent-ios
+
+# 导出对标上游 opengnb 基线的纯净 iOS 补丁
 make patch-upstream
 ```
 
-## App Store Connect 前置配置（签名链路卡点）
+### CI
 
-GitHub Actions Stage 1（真 `iPhoneOS.sdk` 编 `libgnb_ios.a` + 无签名双 Target 构建）不依赖 Apple 账号，永远会绿。
-签名导出 `.ipa`（`gnb_ios-signed-ipa` Artifact）需要以下 Portal 侧前置，缺一则 archive 报
-`Communication with Apple failed: You are not allowed to perform this operation`（ASC Key 对 Identifiers/Provisioning 无写权限）：
+GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml)）会编译 `libgnb_ios.a`、运行 `agent_bridge` 的 `go test`、交叉编译 `libmynet_agent.a`，再做 App + PacketTunnel 的无签名编译验证；配置 ASC Secrets 后会继续自动签名导出 IPA。由于 `agent_bridge/go.mod` 以 `../../mynet_agent` 引用同级仓库，CI 将 `mynet_ios` 与 `mynet_agent` 分别 checkout 到 `src/mynet_ios`、`src/mynet_agent`；若 `mynet_agent` 为私有仓库，需在仓库 Secrets 中配置可读取它的 `MYNET_AGENT_TOKEN`。
 
-1. **接受最新 Program License Agreement**：App Store Connect 首页黄条 → **Business** → **Agreements, Check** → 接受待签协议（最常见的「not allowed」原因）。
-2. **确认 API Key 权限**：**Users and Access** → **Integrations**（App Store Connect API）→ Key `2R3723Q82P` → 角色需 **App Manager**（或 Admin），且 **Access to Certificates, Identifiers & Profiles** = **All resources**。Key 的角色/权限创建后不可改——不满足则新建 Key（Role 选 App Manager，勾选上述 Access），再更新 GitHub Secrets `ASC_KEY_ID` 与 `ASC_KEY_P8_BASE64`。
-3. **（可选）预注册 Identifiers**：**Certificates, Identifiers & Profiles** → **Identifiers** → `+` → **App IDs** → 填 `club.mynet.gnb`（名称 MyNet GNB iOS）与 `club.mynet.gnb.tunnel`（MyNet GNB Packet Tunnel），勾选 Capabilities：**App Groups**（`group.club.mynet.ios`）与 **Network Extensions**（Packet Tunnel）。Xcode 自动签名也能代注册，但需步骤 2 的权限；预注册可让首跑更稳。
-4. **（ad-hoc/development 导出）注册测试设备**：**Devices** → `+` 填测试机 UDID（Xcode → Window → Devices and Simulators 读取）。当前账号已有 5 台已注册设备，可直接使用。
+## 真机上机前检查清单
 
-完成后在 Actions 上 **Re-run jobs**（或重新 `workflow_dispatch`），`gnb_ios-signed-ipa` Artifact 即导出。
-
-## 后续阶段规划
-
-- **Phase 2**：数据面切回 `mynet_gnb`，集成 `mynet_agent`（Go `gomobile` XCFramework）+ `mynet_gui`（`WKWebView`）。
-- **Phase 3**：Proxy Exit 客户端分流（虚拟 DNS / FakeIP）与 `utcd` 加速及 Fail-Open。
+- 在 `gnb_ios/project.yml` / Xcode 工程中填入 `DEVELOPMENT_TEAM` 并确保 App ID（`club.mynet.gnb`、`club.mynet.gnb.tunnel`）已开启 App Groups（`group.club.mynet.ios`）与 Network Extensions（Packet Tunnel）。
+- 验证 `PacketTunnel` 在真机启动：GNB 数据面建链、`status.json` / `peers.json` 刷新、Wi-Fi ↔ 5G 切换触发 `REBIND`、息屏保活与内存占用。
+- 验证扫码认领 / 账号登录 / 网关切换 / 代理出口 / 自定义域名 / 云端域名刷新在真实网关下的端到端行为。

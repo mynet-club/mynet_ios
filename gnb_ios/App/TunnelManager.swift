@@ -3,20 +3,27 @@ import Foundation
 import Combine
 
 @MainActor
-final class TunnelManager: ObservableObject {
+final class TunnelManager: NSObject, ObservableObject {
     @Published var vpnStatus: NEVPNStatus = .invalid
-    @Published var statusSummary: String = "STOPPED"
-    @Published var logTail: String = ""
+    @Published var status: GnbStatusPayload?
     @Published var lastError: String?
-    @Published var configSummary: String = "未检测到配置"
+    @Published var managerReady: Bool = false
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollTimer: Timer?
+    private var loadingTask: Task<Void, Never>?
 
-    init() {
-        refreshConfigSummary()
-        Task { await loadOrCreateManager() }
+    override init() {
+        super.init()
+        #if targetEnvironment(simulator)
+        lastError = "当前为模拟器环境，不支持 VPN 隧道，请使用真机连接"
+        managerReady = false
+        loadingTask = Task {}
+        #else
+        loadingTask = Task { await loadOrCreateManager() }
+        #endif
+        startPolling()
     }
 
     deinit {
@@ -26,155 +33,143 @@ final class TunnelManager: ObservableObject {
         pollTimer?.invalidate()
     }
 
-    func loadOrCreateManager() async {
+    private func loadOrCreateManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            if let existing = managers.first {
-                manager = existing
-            } else {
-                let m = NETunnelProviderManager()
-                let proto = NETunnelProviderProtocol()
-                proto.providerBundleIdentifier = AppGroupPaths.tunnelBundleIdentifier
-                proto.serverAddress = "OpenGNB"
-                m.protocolConfiguration = proto
-                m.localizedDescription = "GNB iOS PoC"
-                m.isEnabled = true
-                try await m.saveToPreferences()
-                try await m.loadFromPreferences()
-                manager = m
+            let existing = managers.first { m in
+                (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroupPaths.tunnelBundleIdentifier
+            } ?? managers.first
+            let m = existing ?? NETunnelProviderManager()
+            let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = AppGroupPaths.tunnelBundleIdentifier
+            proto.serverAddress = "MyNet"
+            if proto.providerConfiguration == nil {
+                proto.providerConfiguration = [:]
             }
-            observeStatus()
-            vpnStatus = manager?.connection.status ?? .disconnected
-            startPolling()
+            m.protocolConfiguration = proto
+            m.localizedDescription = "MyNet"
+            m.isEnabled = true
+            try await m.saveToPreferences()
+            try await m.loadFromPreferences()
+            self.manager = m
+            self.managerReady = true
+            observeStatus(connection: m.connection)
+            self.vpnStatus = m.connection.status
         } catch {
-            lastError = "Load VPN preference failed: \(error.localizedDescription)"
+            self.lastError = "加载 VPN 配置失败: \(error.localizedDescription)"
+            self.managerReady = false
         }
     }
 
-    func toggleTunnel() {
-        lastError = nil
-        guard let manager else {
-            lastError = "VPN manager not ready"
-            return
+    private func waitForManager() async -> NETunnelProviderManager? {
+        if let manager { return manager }
+        if let loadingTask {
+            await loadingTask.value
         }
-        if vpnStatus == .connected || vpnStatus == .connecting {
-            manager.connection.stopVPNTunnel()
-        } else {
+        return manager
+    }
+
+    func start(mode: GnbRouteMode, confDir: URL, gateway: String) async throws {
+        guard let manager = await waitForManager() else {
+            throw NSError(domain: "club.mynet.gnb", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: lastError ?? "VPN 管理器尚未就绪，请稍后重试",
+            ])
+        }
+        GnbStatusStore.clearLastError()
+        lastError = nil
+
+        let options: [String: NSObject] = [
+            GnbTunnelOptions.confDir: confDir.path as NSString,
+            GnbTunnelOptions.mode: mode.rawValue as NSString,
+            GnbTunnelOptions.gateway: (gateway.isEmpty ? AgentBridge.defaultGateway : gateway) as NSString,
+            GnbTunnelOptions.deviceName: "ios" as NSString,
+        ]
+        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+            proto.providerConfiguration = options
+        }
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
+        try manager.connection.startVPNTunnel(options: options)
+    }
+
+    func stop() {
+        manager?.connection.stopVPNTunnel()
+    }
+
+    func sendCommand(_ cmd: GnbIPCCommand) async -> Data? {
+        guard let manager,
+              let session = manager.connection as? NETunnelProviderSession,
+              session.status == .connected else {
+            return nil
+        }
+        let payload = Data(cmd.rawValue.utf8)
+        return await withCheckedContinuation { continuation in
             do {
-                try AppGroupPaths.ensureDirectoriesExist()
-                _ = try GnbConfigParser.parseAndValidate(confDir: AppGroupPaths.confDirURL)
-                try manager.connection.startVPNTunnel()
+                try session.sendProviderMessage(payload) { response in
+                    continuation.resume(returning: response)
+                }
             } catch {
-                lastError = error.localizedDescription
+                continuation.resume(returning: nil)
             }
-        }
-    }
-
-    func syncFromDocumentsFolder() {
-        lastError = nil
-        let fm = FileManager.default
-        guard let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let srcConf = docsURL.appendingPathComponent("conf", isDirectory: true)
-        guard fm.fileExists(atPath: srcConf.path) else {
-            lastError = "请在「文件」App 或 Finder 共享目录中放入 conf/ 文件夹"
-            return
-        }
-        do {
-            try AppGroupPaths.ensureDirectoriesExist()
-            let dstConf = AppGroupPaths.confDirURL
-            if fm.fileExists(atPath: dstConf.path) {
-                try fm.removeItem(at: dstConf)
-            }
-            try fm.copyItem(at: srcConf, to: dstConf)
-            refreshConfigSummary()
-        } catch {
-            lastError = "同步 conf 失败: \(error.localizedDescription)"
-        }
-    }
-
-    func refreshConfigSummary() {
-        do {
-            let cfg = try GnbConfigParser.parseAndValidate(confDir: AppGroupPaths.confDirURL)
-            configSummary = "node=\(cfg.localNodeId) | ip=\(cfg.ipv4Address) | mtu=\(cfg.mtu) | routes=\(cfg.includedIPv4Routes.count)"
-        } catch {
-            configSummary = error.localizedDescription
         }
     }
 
     func sendRebind() {
-        guard let session = manager?.connection as? NETunnelProviderSession,
-              let data = GnbIPCCommand.rebind.rawValue.data(using: .utf8) else { return }
-        try? session.sendProviderMessage(data) { _ in }
+        Task { _ = await sendCommand(.rebind) }
     }
 
-    private func observeStatus() {
+    func reloadDns() async -> [String: Any]? {
+        if let data = await sendCommand(.dnsReload),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        return nil
+    }
+
+    func refreshCloudDns() async -> [String: Any]? {
+        if let data = await sendCommand(.dnsRefresh),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        return nil
+    }
+
+    private func observeStatus(connection: NEVPNConnection) {
         if let obs = statusObserver {
             NotificationCenter.default.removeObserver(obs)
         }
-        guard let conn = manager?.connection else { return }
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
-            object: conn,
+            object: connection,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                self.vpnStatus = conn.status
-                self.pollExtensionStatus()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.vpnStatus = connection.status
+                self.refreshFromDisk()
+                if connection.status == .disconnected || connection.status == .invalid {
+                    let err = GnbStatusStore.readLastError()
+                    if !err.isEmpty { self.lastError = err }
+                }
             }
         }
     }
 
     private func startPolling() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollExtensionStatus()
-                self?.refreshLogTail()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshFromDisk()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
-    private func pollExtensionStatus() {
-        guard vpnStatus == .connected,
-              let session = manager?.connection as? NETunnelProviderSession,
-              let data = GnbIPCCommand.status.rawValue.data(using: .utf8) else {
-            statusSummary = statusLabel(vpnStatus)
-            return
+    private func refreshFromDisk() {
+        if let conn = manager?.connection {
+            vpnStatus = conn.status
         }
-        do {
-            try session.sendProviderMessage(data) { [weak self] resp in
-                guard let resp,
-                      let payload = try? JSONDecoder().decode(GnbStatusPayload.self, from: resp) else { return }
-                Task { @MainActor in
-                    if payload.running {
-                        self?.statusSummary = "RUNNING | node=\(payload.uuid ?? 0) | ip=\(payload.ip4 ?? "-") | peers=\(payload.peersOnline ?? 0)/\(payload.peersTotal ?? 0) | rx=\(payload.rxBytes ?? 0)B tx=\(payload.txBytes ?? 0)B"
-                    } else {
-                        self?.statusSummary = "STOPPED"
-                    }
-                }
-            }
-        } catch {
-            statusSummary = statusLabel(vpnStatus)
-        }
-    }
-
-    private func refreshLogTail() {
-        guard let data = try? Data(contentsOf: AppGroupPaths.stdLogURL),
-              let text = String(data: data, encoding: .utf8) else { return }
-        let lines = text.components(separatedBy: .newlines).suffix(40)
-        logTail = lines.joined(separator: "\n")
-    }
-
-    private func statusLabel(_ s: NEVPNStatus) -> String {
-        switch s {
-        case .invalid: return "INVALID"
-        case .disconnected: return "DISCONNECTED"
-        case .connecting: return "CONNECTING"
-        case .connected: return "CONNECTED"
-        case .reasserting: return "REASSERTING"
-        case .disconnecting: return "DISCONNECTING"
-        @unknown default: return "UNKNOWN"
-        }
+        status = GnbStatusStore.readStatus()
     }
 }
