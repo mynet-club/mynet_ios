@@ -1,0 +1,312 @@
+name: Release iOS IPA (GitHub macOS)
+
+# Tag 触发的云端 macOS 自动编译、签名与发布流水线（完全不占用本机 Mac）：
+#   - 触发条件：推送 tag（兼容 v0.1.0 与 0.1.0 两种格式）或手动 workflow_dispatch
+#   - 运行环境：GitHub 托管 macos-15（内置 Xcode + iPhoneOS SDK）
+#   - 必需仓库 Secrets：
+#       - ASC_KEY_ID          : App Store Connect API Key ID
+#       - ASC_ISSUER_ID       : App Store Connect Issuer ID
+#       - ASC_KEY_P8_BASE64   : AuthKey_<ID>.p8 的 base64 编码
+#       - APPLE_TEAM_ID       : 可选，默认 GZ4LT9W9H9
+#       - MYNET_AGENT_TOKEN   : 若 mynet-club/mynet_agent 为私有仓，需配置有读权限的 token
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "IPA 导出方式（ad-hoc 适合内测分发，development 适合开发机，app-store-connect 适合 TestFlight/商店）"
+        required: false
+        default: "ad-hoc"
+        type: choice
+        options:
+          - ad-hoc
+          - development
+          - app-store-connect
+      version:
+        description: "手动触发时的版本号（留空则使用当前 ref/run_number）"
+        required: false
+        default: ""
+      publish_release:
+        description: "是否发布/更新 GitHub Release（tag 触发默认自动发布）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-ios:
+    runs-on: macos-15
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID || 'GZ4LT9W9H9' }}
+      EXPORT_METHOD: ${{ github.event.inputs.export_method || vars.IOS_EXPORT_METHOD || 'ad-hoc' }}
+    defaults:
+      run:
+        # agent_bridge/go.mod 使用 replace ../../mynet_agent，需与 mynet_agent 同级放置
+        working-directory: src/mynet_ios
+
+    steps:
+      - name: Checkout mynet_ios
+        uses: actions/checkout@v4
+        with:
+          path: src/mynet_ios
+
+      - name: Checkout mynet_agent
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_agent
+          path: src/mynet_agent
+          token: ${{ secrets.MYNET_AGENT_TOKEN || github.token }}
+
+      - name: Validate ASC signing secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$ASC_KEY_ID" ] || missing="$missing ASC_KEY_ID"
+          [ -n "$ASC_ISSUER_ID" ] || missing="$missing ASC_ISSUER_ID"
+          [ -n "$ASC_KEY_P8_BASE64" ] || missing="$missing ASC_KEY_P8_BASE64"
+          if [ -n "$missing" ]; then
+            echo "::error title=缺少签名 Secrets::请先在仓库 Settings → Secrets and variables → Actions 中配置:${missing}"
+            exit 1
+          fi
+
+      - name: Resolve version and release metadata
+        id: meta
+        env:
+          INPUT_VER: ${{ github.event.inputs.version }}
+          INPUT_PUB: ${{ github.event.inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            SHOULD_RELEASE="true"
+          else
+            RAW="${INPUT_VER:-0.0.0-dev.${GITHUB_RUN_NUMBER}}"
+            TAG_NAME="${RAW}"
+            VERSION="${RAW#v}"
+            SHOULD_RELEASE="${INPUT_PUB:-false}"
+          fi
+
+          # CFBundleShortVersionString 仅保留主版本号 x.y.z（去掉 -rc.1 等后缀以满足 Xcode 校验）
+          SHORT_VERSION="${VERSION%%-*}"
+          if ! echo "$SHORT_VERSION" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            SHORT_VERSION="0.1.0"
+          fi
+
+          IS_PRERELEASE="false"
+          case "$VERSION" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "version=${VERSION}"
+            echo "short_version=${SHORT_VERSION}"
+            echo "build_number=${GITHUB_RUN_NUMBER}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "should_release=${SHOULD_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "▸ tag=${TAG_NAME} version=${VERSION} short_version=${SHORT_VERSION} build=${GITHUB_RUN_NUMBER} export_method=${EXPORT_METHOD} release=${SHOULD_RELEASE}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: src/mynet_ios/agent_bridge/go.sum
+
+      - name: Inspect Xcode & install XcodeGen
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen --version
+
+      - name: Build libgnb_ios.a (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_gnb_ios.sh scripts/build_agent_ios.sh
+          make build-lib-ios
+          lipo -info dist/ios-arm64/libgnb_ios.a
+          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | head -n 12
+
+      - name: Run agent_bridge tests
+        working-directory: src/mynet_ios/agent_bridge
+        run: go test ./...
+
+      - name: Build libmynet_agent.a (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          make build-agent-ios
+          lipo -info dist/ios-arm64/libmynet_agent.a
+
+      - name: Inject version, Team ID & generate gnb_ios.xcodeproj
+        env:
+          SHORT_VERSION: ${{ steps.meta.outputs.short_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import os, pathlib, re
+          p = pathlib.Path("gnb_ios/project.yml")
+          txt = p.read_text()
+          team = os.environ["APPLE_TEAM_ID"]
+          txt = re.sub(r'DEVELOPMENT_TEAM:\s*"[^"]*"', f'DEVELOPMENT_TEAM: "{team}"', txt)
+          p.write_text(txt)
+          PYEOF
+
+          for plist in gnb_ios/App/Info.plist gnb_ios/PacketTunnel/Info.plist; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VERSION}" "$plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$plist"
+          done
+
+          make generate-xcodeproj
+
+      - name: Prepare temporary keychain & ASC API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/ios-build.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+          chmod 600 "$ASC_KEY_PATH"
+
+      - name: Archive and export signed IPA
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASC_KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          ARCHIVE_PATH="$RUNNER_TEMP/gnb_ios.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/export"
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+          OUT_DIR="$RUNNER_TEMP/release"
+          mkdir -p "$EXPORT_DIR" "$OUT_DIR"
+
+          AUTH_ARGS=(
+            -allowProvisioningUpdates
+            -authenticationKeyPath "$ASC_KEY_PATH"
+            -authenticationKeyID "$ASC_KEY_ID"
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          )
+
+          report_hint() {
+            local log="$1"
+            if grep -q "not allowed to perform this operation" "$log"; then
+              echo "::error title=ASC Key 权限不足::当前 ASC API Key 缺少证书/描述文件管理权限（需 App Manager/Admin 且开启 Access to Certificates, Identifiers & Profiles = All resources，并确认已签署最新 Program License Agreement）。"
+            elif grep -qE "No profiles for|No signing certificate" "$log"; then
+              echo "::error title=缺少 iOS 证书或描述文件::请确认 Team ${APPLE_TEAM_ID} 已配置 App IDs（club.mynet.gnb 与 club.mynet.gnb.tunnel，开启 App Groups 和 Network Extensions）及对应设备/分发权限。"
+            fi
+          }
+
+          run_xc() {
+            local log="$1"; shift
+            set +e
+            "$@" 2>&1 | tee "$log"
+            local st=${PIPESTATUS[0]}
+            set -e
+            if [ "$st" -ne 0 ]; then report_hint "$log"; fi
+            return "$st"
+          }
+
+          run_xc "$RUNNER_TEMP/archive.log" xcodebuild archive \
+            -project gnb_ios/gnb_ios.xcodeproj \
+            -scheme gnb_ios \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -archivePath "$ARCHIVE_PATH" \
+            "${AUTH_ARGS[@]}"
+
+          cat > "$EXPORT_PLIST" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>destination</key>
+            <string>export</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          run_xc "$RUNNER_TEMP/export.log" xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportPath "$EXPORT_DIR" \
+            -exportOptionsPlist "$EXPORT_PLIST" \
+            "${AUTH_ARGS[@]}"
+
+          RAW_IPA="$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' | head -n 1)"
+          test -n "$RAW_IPA" || { echo "✗ 未找到导出的 .ipa 文件" >&2; exit 1; }
+
+          FINAL_NAME="mynet-ios_${VERSION}_arm64.ipa"
+          cp "$RAW_IPA" "$OUT_DIR/$FINAL_NAME"
+          (cd "$OUT_DIR" && shasum -a 256 "$FINAL_NAME" > "${FINAL_NAME}.sha256")
+
+          # 校验 IPA 包含主 App 与 PacketTunnel 扩展
+          unzip -l "$OUT_DIR/$FINAL_NAME" | grep -q 'Payload/gnb_ios.app/gnb_ios'
+          unzip -l "$OUT_DIR/$FINAL_NAME" | grep -q 'Payload/gnb_ios.app/PlugIns/PacketTunnel.appex/PacketTunnel'
+
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/${FINAL_NAME}.sha256"
+
+      - name: Upload signed IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynet-ios-${{ steps.meta.outputs.version }}-arm64-ipa
+          path: |
+            ${{ runner.temp }}/release/*.ipa
+            ${{ runner.temp }}/release/*.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: MyNet iOS ${{ steps.meta.outputs.tag_name }}
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/release/*.ipa
+            ${{ runner.temp }}/release/*.sha256
+
+      - name: Clean up temporary keychain & ASC key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/ios-build.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/gnb_ios.xcarchive" "$RUNNER_TEMP/export" "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP/ExportOptions.plist"
