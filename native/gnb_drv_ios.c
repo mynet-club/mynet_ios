@@ -46,6 +46,7 @@ struct gnb_ios_udphdr {
 } __attribute__((packed));
 
 static volatile int g_ios_tun_fd = -1;
+static volatile uint32_t g_tunnel_generation = 0;
 
 extern int mynet_dns_should_proxy(const char *qname);
 extern int mynet_dns_query_domestic(const unsigned char *req, int req_len, unsigned char *resp, int resp_cap);
@@ -56,7 +57,48 @@ static volatile uint32_t g_overseas_dns_nbo = 0;
 static volatile int g_dom_dns_inflight = 0;
 
 void gnb_ios_set_tun_fd(int tun_fd) {
+    __atomic_add_fetch(&g_tunnel_generation, 1, __ATOMIC_SEQ_CST);
     g_ios_tun_fd = tun_fd;
+}
+
+void gnb_ios_tune_udp_socket(int fd) {
+    if (fd < 0) {
+        return;
+    }
+    const int desired = 512 * 1024;
+    const int fallback = 256 * 1024;
+    int sz = desired;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) != 0) {
+        sz = fallback;
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    }
+    sz = desired;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) != 0) {
+        sz = fallback;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    }
+}
+
+static ssize_t write_tun_fd(int fd, const void *buf, size_t len) {
+    int eintr_retries = 0;
+    int nobufs_retries = 0;
+    for (;;) {
+        ssize_t wlen = write(fd, buf, len);
+        if (wlen >= 0) {
+            return wlen;
+        }
+        int err = errno;
+        if (err == EINTR && eintr_retries < 4) {
+            eintr_retries++;
+            continue;
+        }
+        if ((err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) && nobufs_retries < 6) {
+            nobufs_retries++;
+            usleep(200);
+            continue;
+        }
+        return -1;
+    }
 }
 
 void gnb_ios_set_smart_dns(int enabled, const char *overseas_dns_ip) {
@@ -123,8 +165,12 @@ static int parse_dns_qname(const uint8_t *dns, size_t dns_len, char *out, size_t
     return w > 0 ? 1 : 0;
 }
 
+#define DOM_DNS_WORKERS   4
+#define DOM_DNS_QUEUE_CAP 32
+
 typedef struct {
     int tun_fd;
+    uint32_t generation;
     uint32_t client_ip_nbo;
     uint16_t client_port_nbo;
     uint32_t virtual_dns_nbo;
@@ -132,45 +178,111 @@ typedef struct {
     uint8_t req[1500];
 } dom_dns_task_t;
 
+static pthread_mutex_t g_dom_dns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_dom_dns_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t  g_dom_dns_once = PTHREAD_ONCE_INIT;
+static dom_dns_task_t  g_dom_dns_queue[DOM_DNS_QUEUE_CAP];
+static int             g_dom_dns_head = 0;
+static int             g_dom_dns_tail = 0;
+static int             g_dom_dns_count = 0;
+static int             g_dom_dns_pool_ready = 0;
+
 static void *domestic_dns_worker(void *arg) {
-    dom_dns_task_t *t = (dom_dns_task_t *)arg;
+    (void)arg;
     uint8_t pkt[2048];
-    uint8_t *dns_out = pkt + sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr);
-    int cap = (int)(sizeof(pkt) - sizeof(struct gnb_ios_iphdr) - sizeof(struct gnb_ios_udphdr));
-    int rlen = mynet_dns_query_domestic(t->req, t->req_len, dns_out, cap);
-    if (rlen > 0 && t->tun_fd >= 0 && t->tun_fd == g_ios_tun_fd) {
-        size_t total = sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr) + (size_t)rlen;
-        struct gnb_ios_iphdr *ip = (struct gnb_ios_iphdr *)pkt;
-        memset(ip, 0, sizeof(struct gnb_ios_iphdr));
-        ip->version = 4;
-        ip->ihl = 5;
-        ip->ttl = 64;
-        ip->protocol = IPPROTO_UDP;
-        ip->tot_len = htons((uint16_t)total);
-        ip->saddr = t->virtual_dns_nbo;
-        ip->daddr = t->client_ip_nbo;
+    for (;;) {
+        dom_dns_task_t task;
+        pthread_mutex_lock(&g_dom_dns_mu);
+        while (g_dom_dns_count == 0) {
+            pthread_cond_wait(&g_dom_dns_cv, &g_dom_dns_mu);
+        }
+        task = g_dom_dns_queue[g_dom_dns_head];
+        g_dom_dns_head = (g_dom_dns_head + 1) % DOM_DNS_QUEUE_CAP;
+        g_dom_dns_count--;
+        pthread_mutex_unlock(&g_dom_dns_mu);
 
-        struct gnb_ios_udphdr *udp = (struct gnb_ios_udphdr *)(pkt + sizeof(struct gnb_ios_iphdr));
-        udp->source = htons(53);
-        udp->dest = t->client_port_nbo;
-        udp->len = htons((uint16_t)(sizeof(struct gnb_ios_udphdr) + (size_t)rlen));
-        udp->check = 0;
+        uint8_t *dns_out = pkt + sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr);
+        int cap = (int)(sizeof(pkt) - sizeof(struct gnb_ios_iphdr) - sizeof(struct gnb_ios_udphdr));
+        int rlen = mynet_dns_query_domestic(task.req, task.req_len, dns_out, cap);
+        uint32_t gen_now = __atomic_load_n(&g_tunnel_generation, __ATOMIC_SEQ_CST);
+        if (rlen > 0 && task.tun_fd >= 0 && task.tun_fd == g_ios_tun_fd && task.generation == gen_now) {
+            size_t total = sizeof(struct gnb_ios_iphdr) + sizeof(struct gnb_ios_udphdr) + (size_t)rlen;
+            struct gnb_ios_iphdr *ip = (struct gnb_ios_iphdr *)pkt;
+            memset(ip, 0, sizeof(struct gnb_ios_iphdr));
+            ip->version = 4;
+            ip->ihl = 5;
+            ip->ttl = 64;
+            ip->protocol = IPPROTO_UDP;
+            ip->tot_len = htons((uint16_t)total);
+            ip->saddr = task.virtual_dns_nbo;
+            ip->daddr = task.client_ip_nbo;
 
-        fix_ipv4_udp_checksums(pkt, total);
-        (void)write(t->tun_fd, pkt, total);
+            struct gnb_ios_udphdr *udp = (struct gnb_ios_udphdr *)(pkt + sizeof(struct gnb_ios_iphdr));
+            udp->source = htons(53);
+            udp->dest = task.client_port_nbo;
+            udp->len = htons((uint16_t)(sizeof(struct gnb_ios_udphdr) + (size_t)rlen));
+            udp->check = 0;
+
+            fix_ipv4_udp_checksums(pkt, total);
+            (void)write_tun_fd(task.tun_fd, pkt, total);
+        }
+        __atomic_sub_fetch(&g_dom_dns_inflight, 1, __ATOMIC_SEQ_CST);
     }
-    __sync_fetch_and_sub(&g_dom_dns_inflight, 1);
-    free(t);
     return NULL;
+}
+
+static void dom_dns_pool_init(void) {
+    int started = 0;
+    for (int i = 0; i < DOM_DNS_WORKERS; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, domestic_dns_worker, NULL) == 0) {
+            pthread_detach(tid);
+            started++;
+        }
+    }
+    g_dom_dns_pool_ready = (started > 0) ? 1 : 0;
+}
+
+static int dom_dns_enqueue(const dom_dns_task_t *task) {
+    pthread_once(&g_dom_dns_once, dom_dns_pool_init);
+    if (!g_dom_dns_pool_ready) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_dom_dns_mu);
+    if (g_dom_dns_count >= DOM_DNS_QUEUE_CAP) {
+        pthread_mutex_unlock(&g_dom_dns_mu);
+        return 0;
+    }
+    g_dom_dns_queue[g_dom_dns_tail] = *task;
+    g_dom_dns_tail = (g_dom_dns_tail + 1) % DOM_DNS_QUEUE_CAP;
+    g_dom_dns_count++;
+    __atomic_add_fetch(&g_dom_dns_inflight, 1, __ATOMIC_SEQ_CST);
+    pthread_cond_signal(&g_dom_dns_cv);
+    pthread_mutex_unlock(&g_dom_dns_mu);
+    return 1;
 }
 
 /*
  * On iOS NEPacketTunnelProvider, UDP sockets created inside the extension
  * process bypass the tunnel automatically when includedRoutes only cover
  * overlay subnets (or when excludedRoutes exclude relay/index endpoints).
+ * Raise SO_SNDBUF/SO_RCVBUF above Darwin's 9 KiB UDP send-buffer default so
+ * bursty TCP-over-UDP traffic does not drop on local socket enqueue.
  */
 void bind_socket_if(gnb_core_t *gnb_core) {
-    (void)gnb_core;
+    if (NULL == gnb_core || NULL == gnb_core->conf) {
+        return;
+    }
+    for (int i = 0; i < (int)gnb_core->conf->udp4_socket_num; i++) {
+        if (gnb_core->udp_ipv4_sockets[i] >= 0) {
+            gnb_ios_tune_udp_socket(gnb_core->udp_ipv4_sockets[i]);
+        }
+    }
+    for (int i = 0; i < (int)gnb_core->conf->udp6_socket_num; i++) {
+        if (gnb_core->udp_ipv6_sockets[i] >= 0) {
+            gnb_ios_tune_udp_socket(gnb_core->udp_ipv6_sockets[i]);
+        }
+    }
 }
 
 /*
@@ -239,26 +351,21 @@ static int read_tun_ios(gnb_core_t *gnb_core, void *buf, size_t buf_size) {
         fix_ipv4_udp_checksums(pkt, (size_t)rlen);
         return (int)rlen;
     }
-    if (dns_len <= 1500 && __sync_fetch_and_add(&g_dom_dns_inflight, 1) < 16) {
-        dom_dns_task_t *task = (dom_dns_task_t *)malloc(sizeof(dom_dns_task_t));
-        if (task) {
-            task->tun_fd = gnb_core->tun_fd;
-            task->client_ip_nbo = ip->saddr;
-            task->client_port_nbo = udp->source;
-            task->virtual_dns_nbo = g_virtual_dns_nbo;
-            task->req_len = (int)dns_len;
-            memcpy(task->req, dns, dns_len);
-            pthread_t tid;
-            if (pthread_create(&tid, NULL, domestic_dns_worker, task) == 0) {
-                pthread_detach(tid);
-                // TUN and UDP share one select loop. A second read would
-                // block incoming UDP until another TUN packet arrives.
-                return 0;
-            }
-            free(task);
+    if (dns_len <= 1500) {
+        dom_dns_task_t task;
+        task.tun_fd = gnb_core->tun_fd;
+        task.generation = __atomic_load_n(&g_tunnel_generation, __ATOMIC_SEQ_CST);
+        task.client_ip_nbo = ip->saddr;
+        task.client_port_nbo = udp->source;
+        task.virtual_dns_nbo = g_virtual_dns_nbo;
+        task.req_len = (int)dns_len;
+        memcpy(task.req, dns, dns_len);
+        if (dom_dns_enqueue(&task)) {
+            // TUN and UDP share one select loop. A second read would
+            // block incoming UDP until another TUN packet arrives.
+            return 0;
         }
     }
-    if (dns_len <= 1500) __sync_fetch_and_sub(&g_dom_dns_inflight, 1);
     ip->daddr = g_overseas_dns_nbo;
     fix_ipv4_udp_checksums(pkt, (size_t)rlen);
     return (int)rlen;
@@ -280,13 +387,13 @@ static int write_tun_ios(gnb_core_t *gnb_core, void *buf, size_t buf_size) {
                     memcpy(tmp, buf, buf_size);
                     ((struct gnb_ios_iphdr *)tmp)->saddr = g_virtual_dns_nbo;
                     fix_ipv4_udp_checksums(tmp, buf_size);
-                    wlen = write(gnb_core->tun_fd, tmp, buf_size);
+                    wlen = write_tun_fd(gnb_core->tun_fd, tmp, buf_size);
                     return (int)wlen;
                 }
             }
         }
     }
-    wlen = write(gnb_core->tun_fd, buf, buf_size);
+    wlen = write_tun_fd(gnb_core->tun_fd, buf, buf_size);
     return (int)wlen;
 }
 

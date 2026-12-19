@@ -24,10 +24,16 @@ final class PacketFlowBridge {
         }
 
         // Increase socket buffers to absorb bursty VPN traffic without drops.
-        var bufSize: Int32 = 512 * 1024
+        let targets: [Int32] = [512 * 1024, 256 * 1024]
         for fd in fds {
-            _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
-            _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            for opt in [SO_SNDBUF, SO_RCVBUF] {
+                for target in targets {
+                    var bufSize = target
+                    if setsockopt(fd, SOL_SOCKET, opt, &bufSize, socklen_t(MemoryLayout<Int32>.size)) == 0 {
+                        break
+                    }
+                }
+            }
         }
 
         lock.lock()
@@ -82,7 +88,16 @@ final class PacketFlowBridge {
                 guard !packet.isEmpty else { continue }
                 packet.withUnsafeBytes { rawBuf in
                     guard let base = rawBuf.baseAddress else { return }
-                    _ = send(fd, base, rawBuf.count, 0)
+                    var retries = 0
+                    while send(fd, base, rawBuf.count, 0) < 0 {
+                        if errno == EINTR { continue }
+                        if (errno == ENOBUFS || errno == EAGAIN) && retries < 6 {
+                            retries += 1
+                            usleep(200)
+                            continue
+                        }
+                        break
+                    }
                 }
             }
             self.startReadingFromPacketFlow()
@@ -96,6 +111,14 @@ final class PacketFlowBridge {
             let maxPacketSize = 8192
             var buffer = [UInt8](repeating: 0, count: maxPacketSize)
 
+            let limit = 32
+            let ipv4 = NSNumber(value: AF_INET)
+            let ipv6 = NSNumber(value: AF_INET6)
+            var packets = [Data]()
+            var protocols = [NSNumber]()
+            packets.reserveCapacity(limit)
+            protocols.reserveCapacity(limit)
+
             while true {
                 self.lock.lock()
                 let active = self.isRunning
@@ -104,16 +127,29 @@ final class PacketFlowBridge {
 
                 guard active, fd >= 0 else { break }
 
-                let n = recv(fd, &buffer, maxPacketSize, 0)
-                if n <= 0 {
+                // Block only for the first packet, then drain an existing burst.
+                packets.removeAll(keepingCapacity: true)
+                protocols.removeAll(keepingCapacity: true)
+                var finished = false
+                while packets.count < limit {
+                    let flags: Int32 = packets.isEmpty ? 0 : MSG_DONTWAIT
+                    let n = recv(fd, &buffer, maxPacketSize, flags)
                     if n < 0 && errno == EINTR { continue }
-                    break
+                    if n <= 0 {
+                        finished = !(n < 0 && errno == EAGAIN)
+                        break
+                    }
+                    packets.append(Data(bytes: buffer, count: n))
+                    protocols.append(buffer[0] >> 4 == 6 ? ipv6 : ipv4)
                 }
-
-                let version = buffer[0] >> 4
-                let proto: NSNumber = (version == 6) ? NSNumber(value: AF_INET6) : NSNumber(value: AF_INET)
-                let data = Data(bytes: buffer, count: n)
-                self.packetFlow.writePackets([data], withProtocols: [proto])
+                if !packets.isEmpty {
+                    // This queue runs one long-lived work item. Release the
+                    // Objective-C bridges to NSArray/NSData after each batch.
+                    autoreleasepool {
+                        _ = self.packetFlow.writePackets(packets, withProtocols: protocols)
+                    }
+                }
+                if finished { break }
             }
         }
     }

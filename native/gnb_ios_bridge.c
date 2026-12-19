@@ -36,6 +36,7 @@
 extern gnb_conf_t *gnb_argv(int argc, char *argv[]);
 extern void gnb_ios_set_tun_fd(int tun_fd);
 extern void gnb_ios_set_smart_dns(int enabled, const char *overseas_dns_ip);
+extern void gnb_ios_tune_udp_socket(int fd);
 
 /* Exported by the embedded Go agent archive (libmynet_agent.a). */
 extern int MynetDnsShouldProxy(char *qname);
@@ -312,8 +313,17 @@ int gnb_ios_rebind_sockets(void) {
             if (old_fd < 0) continue;
             int new_fd = socket(AF_INET6, SOCK_DGRAM, 0);
             if (new_fd < 0) continue;
-            if (0 == gnb_bind_udp_socket_ipv6(new_fd, core->conf->listen_address6_string, core->conf->udp6_ports[i])) {
+            gnb_ios_tune_udp_socket(new_fd);
+            /* Bind to ephemeral port 0 while old_fd is still open (Darwin rejects
+             * duplicate bind on the same port without SO_REUSEPORT -> EADDRINUSE)
+             * and to establish a fresh CGNAT mapping on the new interface. */
+            if (0 == gnb_bind_udp_socket_ipv6(new_fd, core->conf->listen_address6_string, 0)) {
                 if (dup2(new_fd, old_fd) >= 0) {
+                    struct sockaddr_in6 bound;
+                    socklen_t blen = sizeof(bound);
+                    if (getsockname(old_fd, (struct sockaddr *)&bound, &blen) == 0) {
+                        core->conf->udp6_ports[i] = ntohs(bound.sin6_port);
+                    }
                     rebind_count++;
                 }
             }
@@ -327,12 +337,40 @@ int gnb_ios_rebind_sockets(void) {
             if (old_fd < 0) continue;
             int new_fd = socket(AF_INET, SOCK_DGRAM, 0);
             if (new_fd < 0) continue;
-            if (0 == gnb_bind_udp_socket_ipv4(new_fd, core->conf->listen_address4_string, core->conf->udp4_ports[i])) {
+            gnb_ios_tune_udp_socket(new_fd);
+            if (0 == gnb_bind_udp_socket_ipv4(new_fd, core->conf->listen_address4_string, 0)) {
                 if (dup2(new_fd, old_fd) >= 0) {
+                    struct sockaddr_in bound;
+                    socklen_t blen = sizeof(bound);
+                    if (getsockname(old_fd, (struct sockaddr *)&bound, &blen) == 0) {
+                        core->conf->udp4_ports[i] = ntohs(bound.sin_port);
+                    }
                     rebind_count++;
                 }
             }
             close(new_fd);
+        }
+    }
+
+    /* Reset peer probe timestamps & stale non-static PONG state so index_worker
+     * and node_worker immediately re-discover peers over the new interface
+     * instead of sending to stale Wi-Fi/LAN mappings until timeout. */
+    if (rebind_count > 0 && NULL != core->ctl_block && NULL != core->ctl_block->node_zone && NULL != core->local_node) {
+        uint64_t node_num = core->ctl_block->node_zone->node_num;
+        uint64_t local_uuid = core->local_node->uuid64;
+        for (uint64_t i = 0; i < node_num; i++) {
+            gnb_node_t *node = &core->ctl_block->node_zone->node[i];
+            if (node->uuid64 == local_uuid) {
+                continue;
+            }
+            if (!(node->type & GNB_NODE_TYPE_STATIC_ADDR)) {
+                node->udp_addr_status = GNB_NODE_STATUS_UNREACHABL;
+            }
+            node->ping_ts_sec = 0;
+            node->ping_ts_usec = 0;
+            node->last_request_addr_sec = 0;
+            node->last_detect_sec = 0;
+            node->detect_count = 0;
         }
     }
 
@@ -348,7 +386,7 @@ int gnb_ios_rebind_sockets(void) {
 
     GNB_LOG1(core->log, GNB_LOG_ID_CORE, "iOS network change: rebound %d UDP sockets\n", rebind_count);
     pthread_mutex_unlock(&g_state_lock);
-    return 0;
+    return rebind_count;
 }
 
 int gnb_ios_get_status_json(char *buf, size_t buf_size) {

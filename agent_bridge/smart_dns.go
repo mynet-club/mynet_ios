@@ -221,7 +221,7 @@ func queryDomesticDNS(req []byte) ([]byte, error) {
 	upstreams := []string{"223.5.5.5:53", "119.29.29.29:53"}
 	var lastErr error
 	for _, up := range upstreams {
-		conn, err := net.DialTimeout("udp4", up, 1200*time.Millisecond)
+		conn, err := net.DialTimeout("udp", up, 1200*time.Millisecond)
 		if err != nil {
 			lastErr = err
 			continue

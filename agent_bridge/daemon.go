@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,12 +199,21 @@ func (a *mobileAgent) opsForLocalAPI(args []string) (any, error) {
 	return res, nil
 }
 
+func isAppExtensionProcess() bool {
+	return len(os.Args) > 0 && strings.Contains(os.Args[0], ".appex/")
+}
+
 func (a *mobileAgent) Start(homeDir, defaultGateway, deviceName string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	if a.started {
 		return nil
+	}
+	if isAppExtensionProcess() {
+		// Network Extension 进程受 iOS 50 MiB Jetsam 硬限约束，限制 Go 堆上限并收紧 GC 周期。
+		debug.SetMemoryLimit(14 << 20)
+		debug.SetGCPercent(50)
 	}
 	if homeDir == "" {
 		return fmt.Errorf("homeDir is required")
@@ -294,21 +305,40 @@ func (a *mobileAgent) newLocalAPIServer() *localapi.Server {
 // startLocalAPI / 启动本进程的 localapi。App 与 PacketTunnel 扩展运行各自独立的
 // Go runtime，同一时刻只有一个能占用 127.0.0.1:8096；若被另一方占用，则在后台
 // 周期重试，待对方释放后接管，避免扩展停止后 App 侧 localapi 永久不可用。
+func canBindLocalAPI(addr string) bool {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
 func (a *mobileAgent) startLocalAPI(ctx context.Context) {
-	api := a.newLocalAPIServer()
-	if err := api.Start(); err == nil {
-		a.api = api
-		return
+	if canBindLocalAPI(mynetd.DefaultLocalAPI) {
+		api := a.newLocalAPIServer()
+		if err := api.Start(); err == nil {
+			a.api = api
+			return
+		}
+	}
+
+	interval := 3 * time.Second
+	if isAppExtensionProcess() {
+		interval = 10 * time.Second
 	}
 
 	go func() {
-		ticker := time.NewTicker(3 * time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !canBindLocalAPI(mynetd.DefaultLocalAPI) {
+					continue
+				}
 				next := a.newLocalAPIServer()
 				if err := next.Start(); err != nil {
 					continue

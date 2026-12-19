@@ -1,6 +1,6 @@
 import Foundation
 import NetworkExtension
-import os.log
+import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = Logger(subsystem: "club.mynet.gnb.tunnel", category: "PacketTunnel")
@@ -13,6 +13,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeMode: GnbRouteMode = .rule
     private var startedAt: Int64 = 0
     private var smartDnsEnabled = false
+    private var lastPathSignature: String?
+    private var statusBuf = [CChar](repeating: 0, count: 2048)
+    private var peersBuf = [CChar](repeating: 0, count: 128 * 1024)
+    private var lastWrittenStatusData: Data?
+    private var lastWrittenPeersData: Data?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         logger.info("startTunnel requested")
@@ -102,7 +107,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.startedAt = Int64(Date().timeIntervalSince1970)
                     self.observeDefaultPath()
                     self.startStatusReporter(spec: spec, confDir: confDir)
-                    self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), mtu=\(spec.mtu))")
+                    self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), configuredMtu=\(spec.mtu), effectiveMtu=\(Self.tunnelMTU(spec.mtu)))")
                     completionHandler(nil)
                 } catch {
                     self.logger.error("PacketFlowBridge start failed: \(error.localizedDescription, privacy: .public)")
@@ -203,24 +208,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func startStatusReporter(spec: GnbTunSpec, confDir: URL) {
         statusTimer?.cancel()
+        statusQueue.async { [weak self] in
+            self?.lastWrittenStatusData = nil
+            self?.lastWrittenPeersData = nil
+        }
         let timer = DispatchSource.makeTimerSource(queue: statusQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 2.0)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let status = self.currentStatusPayload()
-            GnbStatusStore.writeStatus(status)
-            if let peersData = self.currentPeersData() {
-                try? peersData.write(to: AppGroupPaths.peersJSONURL, options: .atomic)
-            }
-            if status.running {
-                AgentBridge.updateVpnStats(
-                    running: true,
-                    localIp: status.ip4 ?? "",
-                    peersOnline: Int(status.peersOnline ?? 0),
-                    peersTotal: Int(status.peersTotal ?? 0),
-                    rx: Int64(status.rxBytes ?? 0),
-                    tx: Int64(status.txBytes ?? 0)
-                )
+            autoreleasepool {
+                let status = self.currentStatusPayload(useSharedBuffer: true)
+                #if DEBUG
+                self.logger.debug("Tunnel budget remaining=\(os_proc_available_memory() / 1024, privacy: .public) KiB rx=\(status.rxBytes ?? 0, privacy: .public) tx=\(status.txBytes ?? 0, privacy: .public)")
+                #endif
+                if let encoded = try? JSONEncoder().encode(status), encoded != self.lastWrittenStatusData {
+                    self.lastWrittenStatusData = encoded
+                    try? encoded.write(to: AppGroupPaths.statusJSONURL, options: .atomic)
+                }
+                if let peersData = self.currentPeersData(useSharedBuffer: true), peersData != self.lastWrittenPeersData {
+                    self.lastWrittenPeersData = peersData
+                    try? peersData.write(to: AppGroupPaths.peersJSONURL, options: .atomic)
+                }
+                if status.running {
+                    AgentBridge.updateVpnStats(
+                        running: true,
+                        localIp: status.ip4 ?? "",
+                        peersOnline: Int(status.peersOnline ?? 0),
+                        peersTotal: Int(status.peersTotal ?? 0),
+                        rx: Int64(status.rxBytes ?? 0),
+                        tx: Int64(status.txBytes ?? 0)
+                    )
+                }
             }
         }
         statusTimer = timer
@@ -228,7 +246,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         _ = confDir
     }
 
-    private func currentStatusPayload() -> GnbStatusPayload {
+    private func currentStatusPayload(useSharedBuffer: Bool = false) -> GnbStatusPayload {
         var status = GnbStatusPayload(
             running: false,
             uuid: nil,
@@ -243,10 +261,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             proxyClient: nil,
             smartDns: smartDnsEnabled
         )
-        var buf = [CChar](repeating: 0, count: 2048)
-        let n = gnb_ios_get_status_json(&buf, buf.count)
-        if n > 0,
-           let decoded = try? JSONDecoder().decode(GnbStatusPayload.self, from: Data(bytes: buf, count: Int(n))) {
+        let n: Int32
+        let rawData: Data?
+        if useSharedBuffer {
+            n = statusBuf.withUnsafeMutableBufferPointer { ptr in
+                gnb_ios_get_status_json(ptr.baseAddress, ptr.count)
+            }
+            rawData = n > 0 ? statusBuf.withUnsafeBytes { Data($0.prefix(Int(n))) } : nil
+        } else {
+            var buf = [CChar](repeating: 0, count: 2048)
+            n = gnb_ios_get_status_json(&buf, buf.count)
+            rawData = n > 0 ? Data(bytes: buf, count: Int(n)) : nil
+        }
+        if let rawData,
+           let decoded = try? JSONDecoder().decode(GnbStatusPayload.self, from: rawData) {
             status = decoded
             status.startedAt = startedAt > 0 ? startedAt : nil
             status.mode = activeMode.rawValue
@@ -260,7 +288,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (try? JSONEncoder().encode(status)) ?? Data("{\"running\":false}".utf8)
     }
 
-    private func currentPeersData() -> Data? {
+    private func currentPeersData(useSharedBuffer: Bool = false) -> Data? {
+        if useSharedBuffer {
+            let n = peersBuf.withUnsafeMutableBufferPointer { ptr in
+                gnb_ios_get_peers_json(ptr.baseAddress, ptr.count)
+            }
+            if n > 0 {
+                return peersBuf.withUnsafeBytes { Data($0.prefix(Int(n))) }
+            }
+            return Data("[]".utf8)
+        }
         let capacity = 128 * 1024
         var buf = [CChar](repeating: 0, count: capacity)
         let n = gnb_ios_get_peers_json(&buf, buf.count)
@@ -272,9 +309,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Network settings
 
+    // A second GNB hop over a 1400-byte tunnel leaves 1344 bytes for IPv4
+    // (56 bytes of outer headers). Reserve another 20 for IPv6 transport.
+    private static func tunnelMTU(_ configured: Int) -> Int {
+        min(configured, 1324)
+    }
+
     private func buildNetworkSettings(from spec: GnbTunSpec, region: String) -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-        settings.mtu = NSNumber(value: spec.mtu)
+        settings.mtu = NSNumber(value: Self.tunnelMTU(spec.mtu))
 
         let ipv4 = NEIPv4Settings(addresses: [spec.localIpv4], subnetMasks: [spec.ipv4SubnetMask])
         var included: [NEIPv4Route] = []
@@ -344,12 +387,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
+    private static func pathSignature(_ path: NWPath?) -> String {
+        guard let path else { return "nil" }
+        return "\(path.status.rawValue)-\(path.isExpensive)-\(path.isConstrained)-\(path.description)"
+    }
+
     private func observeDefaultPath() {
         pathObservation?.invalidate()
+        lastPathSignature = Self.pathSignature(defaultPath)
         pathObservation = observe(\.defaultPath, options: [.old, .new]) { [weak self] _, change in
             guard let self else { return }
-            guard let newPath = change.newValue ?? nil, newPath.status == .satisfied else { return }
-            self.logger.info("defaultPath changed (expensive=\(newPath.isExpensive))")
+            let newPath = change.newValue ?? nil
+            let sig = Self.pathSignature(newPath)
+            let prevSig = self.lastPathSignature
+            self.lastPathSignature = sig
+            guard let newPath, newPath.status == .satisfied else { return }
+            // Ignore initial KVO emission or redundant updates right after start.
+            let uptime = Int64(Date().timeIntervalSince1970) - self.startedAt
+            if uptime < 3 || sig == prevSig {
+                return
+            }
+            self.logger.info("defaultPath changed (\(prevSig ?? "nil", privacy: .public) -> \(sig, privacy: .public))")
             self.scheduleSocketRebind(delay: 0.4)
         }
     }
@@ -358,9 +416,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.rebindWorkItem?.cancel()
-            let item = DispatchWorkItem {
+            let item = DispatchWorkItem { [weak self] in
                 if gnb_ios_is_running() == 1 {
-                    _ = gnb_ios_rebind_sockets()
+                    let rebound = gnb_ios_rebind_sockets()
+                    self?.logger.info("gnb_ios_rebind_sockets completed: rebound=\(rebound)")
                 }
             }
             self.rebindWorkItem = item

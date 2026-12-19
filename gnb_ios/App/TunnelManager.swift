@@ -40,17 +40,26 @@ final class TunnelManager: NSObject, ObservableObject {
                 (m.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroupPaths.tunnelBundleIdentifier
             } ?? managers.first
             let m = existing ?? NETunnelProviderManager()
-            let proto = (m.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = AppGroupPaths.tunnelBundleIdentifier
-            proto.serverAddress = "MyNet"
-            if proto.providerConfiguration == nil {
-                proto.providerConfiguration = [:]
+            let existingProto = m.protocolConfiguration as? NETunnelProviderProtocol
+            let needsSave = (existing == nil)
+                || (existingProto?.providerBundleIdentifier != AppGroupPaths.tunnelBundleIdentifier)
+                || (existingProto?.serverAddress != "MyNet")
+                || (existingProto?.providerConfiguration == nil)
+                || (m.localizedDescription != "MyNet")
+                || (!m.isEnabled)
+            if needsSave {
+                let proto = existingProto ?? NETunnelProviderProtocol()
+                proto.providerBundleIdentifier = AppGroupPaths.tunnelBundleIdentifier
+                proto.serverAddress = "MyNet"
+                if proto.providerConfiguration == nil {
+                    proto.providerConfiguration = [:]
+                }
+                m.protocolConfiguration = proto
+                m.localizedDescription = "MyNet"
+                m.isEnabled = true
+                try await m.saveToPreferences()
+                try await m.loadFromPreferences()
             }
-            m.protocolConfiguration = proto
-            m.localizedDescription = "MyNet"
-            m.isEnabled = true
-            try await m.saveToPreferences()
-            try await m.loadFromPreferences()
             self.manager = m
             self.managerReady = true
             observeStatus(connection: m.connection)
