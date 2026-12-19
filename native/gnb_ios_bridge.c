@@ -118,6 +118,9 @@ static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static gnb_core_t *g_gnb_core = NULL;
 static pthread_t g_loop_thread;
 static volatile int g_running = 0;
+static char g_last_conf_dir[PATH_MAX];
+static char g_last_run_dir[PATH_MAX];
+static int  g_last_tun_fd = -1;
 
 static void signal_alrm_handler(int signum) {
     (void)signum;
@@ -146,7 +149,9 @@ static void *ios_primary_loop(void *arg) {
             core->ctl_block->status_zone->keep_alive_ts_sec = core->now_time_sec;
         }
         gnb_log_file_open_rotate(core->log, 0);
-        sleep(1);
+        for (int i = 0; i < 10 && g_running; i++) {
+            usleep(100000);
+        }
     }
     return NULL;
 }
@@ -251,12 +256,16 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
 
     g_gnb_core = core;
     g_running = 1;
+    snprintf(g_last_conf_dir, sizeof(g_last_conf_dir), "%s", conf_dir);
+    snprintf(g_last_run_dir, sizeof(g_last_run_dir), "%s", run_dir);
+    g_last_tun_fd = tun_fd;
 
     if (0 != pthread_create(&g_loop_thread, NULL, ios_primary_loop, core)) {
         g_running = 0;
         gnb_core_stop(core);
         gnb_core_release(core);
         g_gnb_core = NULL;
+        g_last_tun_fd = -1;
         gnb_ios_set_tun_fd(-1);
         pthread_mutex_unlock(&g_state_lock);
         return -5;
@@ -289,6 +298,7 @@ void gnb_ios_stop(void) {
         gnb_core_release(core);
     }
     g_gnb_core = NULL;
+    g_last_tun_fd = -1;
     gnb_ios_set_tun_fd(-1);
     pthread_mutex_unlock(&g_state_lock);
 }
@@ -297,96 +307,32 @@ int gnb_ios_is_running(void) {
     return (g_running && NULL != g_gnb_core) ? 1 : 0;
 }
 
+/*
+ * On Darwin, calling dup2() on a socket watched by another thread's select()
+ * wakes select() with EBADF, which causes gnb_primary_worker's loop to exit
+ * permanently. Instead, perform a clean in-process gnb_core restart while
+ * keeping NEPacketTunnelFlow and PacketFlowBridge's socketpair open: fresh
+ * UDP sockets bind on the new interface and index/node workers immediately
+ * POST_ADDR and PING peers.
+ */
 int gnb_ios_rebind_sockets(void) {
+    char conf_dir[PATH_MAX];
+    char run_dir[PATH_MAX];
+    int tun_fd = -1;
+
     pthread_mutex_lock(&g_state_lock);
-    if (!g_running || NULL == g_gnb_core || NULL == g_gnb_core->conf) {
+    if (!g_running || NULL == g_gnb_core || g_last_tun_fd < 0 || g_last_conf_dir[0] == '\0') {
         pthread_mutex_unlock(&g_state_lock);
         return -1;
     }
-
-    gnb_core_t *core = g_gnb_core;
-    int rebind_count = 0;
-
-    if (core->conf->udp_socket_type & GNB_ADDR_TYPE_IPV6) {
-        for (int i = 0; i < core->conf->udp6_socket_num; i++) {
-            int old_fd = core->udp_ipv6_sockets[i];
-            if (old_fd < 0) continue;
-            int new_fd = socket(AF_INET6, SOCK_DGRAM, 0);
-            if (new_fd < 0) continue;
-            gnb_ios_tune_udp_socket(new_fd);
-            /* Bind to ephemeral port 0 while old_fd is still open (Darwin rejects
-             * duplicate bind on the same port without SO_REUSEPORT -> EADDRINUSE)
-             * and to establish a fresh CGNAT mapping on the new interface. */
-            if (0 == gnb_bind_udp_socket_ipv6(new_fd, core->conf->listen_address6_string, 0)) {
-                if (dup2(new_fd, old_fd) >= 0) {
-                    struct sockaddr_in6 bound;
-                    socklen_t blen = sizeof(bound);
-                    if (getsockname(old_fd, (struct sockaddr *)&bound, &blen) == 0) {
-                        core->conf->udp6_ports[i] = ntohs(bound.sin6_port);
-                    }
-                    rebind_count++;
-                }
-            }
-            close(new_fd);
-        }
-    }
-
-    if (core->conf->udp_socket_type & GNB_ADDR_TYPE_IPV4) {
-        for (int i = 0; i < core->conf->udp4_socket_num; i++) {
-            int old_fd = core->udp_ipv4_sockets[i];
-            if (old_fd < 0) continue;
-            int new_fd = socket(AF_INET, SOCK_DGRAM, 0);
-            if (new_fd < 0) continue;
-            gnb_ios_tune_udp_socket(new_fd);
-            if (0 == gnb_bind_udp_socket_ipv4(new_fd, core->conf->listen_address4_string, 0)) {
-                if (dup2(new_fd, old_fd) >= 0) {
-                    struct sockaddr_in bound;
-                    socklen_t blen = sizeof(bound);
-                    if (getsockname(old_fd, (struct sockaddr *)&bound, &blen) == 0) {
-                        core->conf->udp4_ports[i] = ntohs(bound.sin_port);
-                    }
-                    rebind_count++;
-                }
-            }
-            close(new_fd);
-        }
-    }
-
-    /* Reset peer probe timestamps & stale non-static PONG state so index_worker
-     * and node_worker immediately re-discover peers over the new interface
-     * instead of sending to stale Wi-Fi/LAN mappings until timeout. */
-    if (rebind_count > 0 && NULL != core->ctl_block && NULL != core->ctl_block->node_zone && NULL != core->local_node) {
-        uint64_t node_num = core->ctl_block->node_zone->node_num;
-        uint64_t local_uuid = core->local_node->uuid64;
-        for (uint64_t i = 0; i < node_num; i++) {
-            gnb_node_t *node = &core->ctl_block->node_zone->node[i];
-            if (node->uuid64 == local_uuid) {
-                continue;
-            }
-            if (!(node->type & GNB_NODE_TYPE_STATIC_ADDR)) {
-                node->udp_addr_status = GNB_NODE_STATUS_UNREACHABL;
-            }
-            node->ping_ts_sec = 0;
-            node->ping_ts_usec = 0;
-            node->last_request_addr_sec = 0;
-            node->last_detect_sec = 0;
-            node->detect_count = 0;
-        }
-    }
-
-    if (NULL != core->primary_worker && NULL != core->primary_worker->notify) {
-        core->primary_worker->notify(core->primary_worker);
-    }
-    if (NULL != core->index_worker && NULL != core->index_worker->notify) {
-        core->index_worker->notify(core->index_worker);
-    }
-    if (NULL != core->node_worker && NULL != core->node_worker->notify) {
-        core->node_worker->notify(core->node_worker);
-    }
-
-    GNB_LOG1(core->log, GNB_LOG_ID_CORE, "iOS network change: rebound %d UDP sockets\n", rebind_count);
+    snprintf(conf_dir, sizeof(conf_dir), "%s", g_last_conf_dir);
+    snprintf(run_dir, sizeof(run_dir), "%s", g_last_run_dir);
+    tun_fd = g_last_tun_fd;
     pthread_mutex_unlock(&g_state_lock);
-    return rebind_count;
+
+    gnb_ios_stop();
+    int rc = gnb_ios_start(conf_dir, run_dir, tun_fd);
+    return (rc == 0) ? 1 : rc;
 }
 
 int gnb_ios_get_status_json(char *buf, size_t buf_size) {

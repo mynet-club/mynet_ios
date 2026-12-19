@@ -1,19 +1,27 @@
 import Foundation
+import Network
 import NetworkExtension
 import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = Logger(subsystem: "club.mynet.gnb.tunnel", category: "PacketTunnel")
     private var flowBridge: PacketFlowBridge?
-    private var pathObservation: NSKeyValueObservation?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPhysicalSignature: String?
     private var rebindWorkItem: DispatchWorkItem?
     private let controlQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.control")
     private let statusQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.status")
     private var statusTimer: DispatchSourceTimer?
     private var activeMode: GnbRouteMode = .rule
+    private var activeSpec: GnbTunSpec?
+    private var activeRegion: String = "cn"
+    private var activeConfDir: URL?
+    private var activeTunFd: Int32 = -1
+    private var isRebinding = false
+    private var pendingRebind = false
+    private var isStopping = false
     private var startedAt: Int64 = 0
     private var smartDnsEnabled = false
-    private var lastPathSignature: String?
     private var statusBuf = [CChar](repeating: 0, count: 2048)
     private var peersBuf = [CChar](repeating: 0, count: 128 * 1024)
     private var lastWrittenStatusData: Data?
@@ -104,9 +112,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         return
                     }
 
+                    self.controlQueue.sync {
+                        self.isStopping = false
+                        self.isRebinding = false
+                        self.pendingRebind = false
+                        self.lastPhysicalSignature = nil
+                        self.activeSpec = spec
+                        self.activeRegion = region
+                        self.activeConfDir = confDir
+                        self.activeTunFd = gnbTunFd
+                    }
                     self.startedAt = Int64(Date().timeIntervalSince1970)
-                    self.observeDefaultPath()
+                    self.startPathMonitor()
                     self.startStatusReporter(spec: spec, confDir: confDir)
+                    self.appendTunnelLog("started nodeId=\(spec.nodeId) mode=\(spec.routeMode.rawValue) mtu=\(Self.tunnelMTU(spec.mtu))")
                     self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), configuredMtu=\(spec.mtu), effectiveMtu=\(Self.tunnelMTU(spec.mtu)))")
                     completionHandler(nil)
                 } catch {
@@ -129,10 +148,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         logger.info("stopTunnel reason=\(reason.rawValue)")
-        pathObservation?.invalidate()
-        pathObservation = nil
-        rebindWorkItem?.cancel()
-        rebindWorkItem = nil
         statusTimer?.cancel()
         statusTimer = nil
 
@@ -141,6 +156,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler()
                 return
             }
+            self.isStopping = true
+            self.pendingRebind = false
+            self.pathMonitor?.cancel()
+            self.pathMonitor = nil
+            self.lastPhysicalSignature = nil
+            self.rebindWorkItem?.cancel()
+            self.rebindWorkItem = nil
+            self.activeTunFd = -1
+            self.activeSpec = nil
+            self.activeConfDir = nil
             self.flowBridge?.stopSwiftEnd()
             gnb_ios_stop()
             self.flowBridge?.closeGnbEnd()
@@ -387,43 +412,125 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
-    private static func pathSignature(_ path: NWPath?) -> String {
-        guard let path else { return "nil" }
-        return "\(path.status.rawValue)-\(path.isExpensive)-\(path.isConstrained)-\(path.description)"
+    private static func physicalInterfaceSignature(for path: Network.NWPath) -> String {
+        guard path.status == .satisfied else {
+            return "unsatisfied"
+        }
+        let ifaces = path.availableInterfaces
+            .filter { iface in
+                switch iface.type {
+                case .wifi, .cellular, .wiredEthernet:
+                    return true
+                default:
+                    return false
+                }
+            }
+            .map { "\($0.type):\($0.name)" }
+            .sorted()
+        return "\(ifaces.joined(separator: ","))|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)"
     }
 
-    private func observeDefaultPath() {
-        pathObservation?.invalidate()
-        lastPathSignature = Self.pathSignature(defaultPath)
-        pathObservation = observe(\.defaultPath, options: [.old, .new]) { [weak self] _, change in
-            guard let self else { return }
-            let newPath = change.newValue ?? nil
-            let sig = Self.pathSignature(newPath)
-            let prevSig = self.lastPathSignature
-            self.lastPathSignature = sig
-            guard let newPath, newPath.status == .satisfied else { return }
-            // Ignore initial KVO emission or redundant updates right after start.
-            let uptime = Int64(Date().timeIntervalSince1970) - self.startedAt
-            if uptime < 3 || sig == prevSig {
-                return
+    private func startPathMonitor() {
+        controlQueue.async { [weak self] in
+            guard let self, !self.isStopping else { return }
+            self.pathMonitor?.cancel()
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard let self, !self.isStopping else { return }
+                let sig = Self.physicalInterfaceSignature(for: path)
+                let prev = self.lastPhysicalSignature
+                self.lastPhysicalSignature = sig
+                if prev == nil {
+                    self.appendTunnelLog("path initial: \(sig)")
+                    return
+                }
+                guard sig != prev else { return }
+                self.logger.info("physical path changed: \(prev ?? "nil", privacy: .public) -> \(sig, privacy: .public)")
+                self.appendTunnelLog("path changed: \(prev ?? "nil") -> \(sig)")
+                guard path.status == .satisfied else { return }
+                self.scheduleSocketRebind(delay: 0.6)
             }
-            self.logger.info("defaultPath changed (\(prevSig ?? "nil", privacy: .public) -> \(sig, privacy: .public))")
-            self.scheduleSocketRebind(delay: 0.4)
+            self.pathMonitor = monitor
+            monitor.start(queue: self.controlQueue)
         }
     }
 
     private func scheduleSocketRebind(delay: TimeInterval) {
         controlQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isStopping else { return }
             self.rebindWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                if gnb_ios_is_running() == 1 {
-                    let rebound = gnb_ios_rebind_sockets()
-                    self?.logger.info("gnb_ios_rebind_sockets completed: rebound=\(rebound)")
-                }
+                self?.performTunnelRebind()
             }
             self.rebindWorkItem = item
             self.controlQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    /// Must run on `controlQueue`.
+    /// Re-applies NEPacketTunnelNetworkSettings so iOS re-attaches utun routes,
+    /// excludedRoutes, and DNS to the new physical interface (Wi-Fi <-> 5G),
+    /// then restarts gnb_core with fresh UDP sockets on the new interface.
+    private func performTunnelRebind() {
+        guard !isStopping else { return }
+        if isRebinding {
+            pendingRebind = true
+            return
+        }
+        guard let spec = activeSpec, let confDir = activeConfDir, activeTunFd >= 0 else {
+            return
+        }
+        isRebinding = true
+        pendingRebind = false
+        reasserting = true
+        appendTunnelLog("rebind begin: stopping gnb_core + refreshing tunnel settings")
+        logger.info("rebind begin: stopping gnb_core + refreshing tunnel settings")
+
+        gnb_ios_stop()
+
+        let settings = buildNetworkSettings(from: spec, region: activeRegion)
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else { return }
+            self.controlQueue.async { [weak self] in
+                guard let self else { return }
+                if self.isStopping || self.activeTunFd < 0 {
+                    self.isRebinding = false
+                    self.reasserting = false
+                    return
+                }
+                if let error {
+                    self.logger.error("rebind setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
+                    self.appendTunnelLog("rebind setTunnelNetworkSettings error: \(error.localizedDescription)")
+                }
+                let rc = confDir.path.withCString { confPath in
+                    AppGroupPaths.runDirURL.path.withCString { runPath in
+                        gnb_ios_start(confPath, runPath, self.activeTunFd)
+                    }
+                }
+                self.reasserting = false
+                self.isRebinding = false
+                self.logger.info("rebind completed: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
+                self.appendTunnelLog("rebind done: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
+                if self.pendingRebind {
+                    self.pendingRebind = false
+                    self.scheduleSocketRebind(delay: 0.6)
+                }
+            }
+        }
+    }
+
+    private func appendTunnelLog(_ message: String) {
+        let formatter = ISO8601DateFormatter()
+        let line = "[\(formatter.string(from: Date()))] [iOS-Tunnel] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let url = AppGroupPaths.stdLogURL
+        if FileManager.default.fileExists(atPath: url.path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
         }
     }
 }
