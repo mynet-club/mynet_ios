@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    # Replace with your paid Apple Developer Team ID before device signing
-    DEVELOPMENT_TEAM: ""
+    # Default signing team; CI can override with APPLE_TEAM_ID
+    DEVELOPMENT_TEAM: "GZ4LT9W9H9"
     CODE_SIGN_STYLE: Automatic
 
 targets:

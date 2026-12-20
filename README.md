@@ -16,7 +16,7 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 ### iOS 平台限制
 
 - 系统不支持按应用 VPN 分流（无 Android `addAllowedApplication` / `addDisallowedApplication` 等价能力），应用分流设置仅保存偏好，隧道作用于全部流量。
-- 真机安装需要付费 Apple Developer 账号（`NetworkExtension` + `App Groups` entitlement）并填写 `DEVELOPMENT_TEAM`；模拟器可完成 UI / agent / 配置逻辑验证，但无法验证真实网络隧道。
+- 真机安装需要付费 Apple Developer 账号（`NetworkExtension` + `App Groups` entitlement），项目默认使用团队 `GZ4LT9W9H9`；模拟器可完成 UI / agent / 配置逻辑验证，但无法验证真实网络隧道。
 
 ## 构建
 
@@ -51,6 +51,6 @@ GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build
 
 ## 真机上机前检查清单
 
-- 在 `gnb_ios/project.yml` / Xcode 工程中填入 `DEVELOPMENT_TEAM` 并确保 App ID（`club.mynet.gnb`、`club.mynet.gnb.tunnel`）已开启 App Groups（`group.club.mynet.ios`）与 Network Extensions（Packet Tunnel）。
+- 如使用其他团队，请在 `gnb_ios/project.yml` / Xcode 工程中修改 `DEVELOPMENT_TEAM`。确保 App ID（`club.mynet.gnb`、`club.mynet.gnb.tunnel`）已开启 App Groups（`group.club.mynet.ios`）与 Network Extensions（Packet Tunnel）。
 - 验证 `PacketTunnel` 在真机启动：GNB 数据面建链、`status.json` / `peers.json` 刷新、Wi-Fi ↔ 5G 切换触发 `REBIND`、息屏保活与内存占用。
 - 验证扫码认领 / 账号登录 / 网关切换 / 代理出口 / 自定义域名 / 云端域名刷新在真实网关下的端到端行为。

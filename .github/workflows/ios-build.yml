@@ -149,11 +149,11 @@ jobs:
 
           # Inject Team ID while keeping CODE_SIGN_STYLE: Automatic
           python3 - << 'PYEOF'
-          import os, pathlib
+          import os, pathlib, re
           p = pathlib.Path("gnb_ios/project.yml")
           txt = p.read_text()
           team = os.environ["APPLE_TEAM_ID"]
-          txt = txt.replace('DEVELOPMENT_TEAM: ""', f'DEVELOPMENT_TEAM: "{team}"')
+          txt = re.sub(r'DEVELOPMENT_TEAM:\s*"[^"]*"', f'DEVELOPMENT_TEAM: "{team}"', txt)
           p.write_text(txt)
           PYEOF
 
