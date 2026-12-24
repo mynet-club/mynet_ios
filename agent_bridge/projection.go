@@ -69,17 +69,21 @@ func sharedState(home string, tunnel bool) (embedded.SharedState, error) {
 	if tunnel {
 		return state, nil
 	}
+	state.Passive, err = tunnelOwnsControl(home)
+	return state, err
+}
+
+func tunnelOwnsControl(home string) (bool, error) {
 	f, err := os.OpenFile(filepath.Join(home, "var", "tunnel.control"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return state, err
+		return false, err
 	}
 	defer f.Close()
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		state.Passive = true
-		err = nil
+		return true, nil
 	}
-	return state, err
+	return false, err
 }
 
 // The tunnel lock signals priority. Wait for the app to drain before

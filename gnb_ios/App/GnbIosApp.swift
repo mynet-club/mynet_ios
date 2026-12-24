@@ -3,6 +3,8 @@ import UIKit
 
 @main
 struct GnbIosApp: App {
+    @Environment(\.scenePhase) private var phase
+
     init() {
         UITextView.appearance().backgroundColor = .clear
     }
@@ -10,6 +12,13 @@ struct GnbIosApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+        }
+        .onChange(of: phase) { next in
+            switch next {
+            case .background: MynetAgentSetBackground(1)
+            case .active: MynetAgentSetBackground(0)
+            default: break
+            }
         }
     }
 }

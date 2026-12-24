@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -39,6 +38,9 @@ type mobileAgent struct {
 	started        bool
 	homeDir        string
 	api            *localapi.Server
+	apiMu          sync.Mutex
+	background     bool
+	localAPIListen string // empty uses the production loopback address
 	tasks          *embedded.Tasks
 	cliMu          sync.Mutex
 	control        embedded.Runtime
@@ -208,7 +210,15 @@ func (a *mobileAgent) Start(homeDir, defaultGateway, deviceName string) error {
 	a.life.Lock()
 	defer a.life.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	err := a.startLocked(homeDir, defaultGateway, deviceName)
+	a.mu.Unlock()
+	if err == nil {
+		a.reconcileLocalAPI()
+	}
+	return err
+}
+
+func (a *mobileAgent) startLocked(homeDir, defaultGateway, deviceName string) error {
 	if a.started {
 		return nil
 	}
@@ -255,7 +265,7 @@ func (a *mobileAgent) Start(homeDir, defaultGateway, deviceName string) error {
 	globalSmartDNS.InitFromHome(homeDir)
 	a.tasks = embedded.NewTasks()
 	a.started = true
-	a.startLocalAPI()
+	a.tasks.Go(a.watchLocalAPI)
 	return nil
 }
 
@@ -286,8 +296,12 @@ func (a *mobileAgent) seedHost(defaultGateway string) error {
 }
 
 func (a *mobileAgent) newLocalAPIServer() *localapi.Server {
+	addr := a.localAPIListen
+	if addr == "" {
+		addr = mynetd.DefaultLocalAPI
+	}
 	api := localapi.NewServer(localapi.Config{
-		Listen: mynetd.DefaultLocalAPI,
+		Listen: addr,
 	})
 	api.Ops = a.opsForLocalAPI
 	api.DeviceFingerprint = creds.DeviceFingerprint
@@ -327,65 +341,67 @@ func (a *mobileAgent) newLocalAPIServer() *localapi.Server {
 	return api
 }
 
-// startLocalAPI / 启动本进程的 localapi。App 与 PacketTunnel 扩展运行各自独立的
-// Go runtime，同一时刻只有一个能占用 127.0.0.1:8096；若被另一方占用，则在后台
-// 周期重试，待对方释放后接管，避免扩展停止后 App 侧 localapi 永久不可用。
-func canBindLocalAPI(addr string) bool {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return false
-	}
-	_ = ln.Close()
-	return true
+// The app must relinquish its listening socket before suspension. A TCP
+// handshake to a suspended process says nothing about HTTP availability.
+func (a *mobileAgent) setBackground(background bool) {
+	a.mu.Lock()
+	a.background = background
+	a.mu.Unlock()
+	a.reconcileLocalAPI()
 }
 
-func (a *mobileAgent) startLocalAPI() {
-	if canBindLocalAPI(mynetd.DefaultLocalAPI) {
-		api := a.newLocalAPIServer()
-		if err := api.Start(); err == nil {
-			a.api = api
-			return
+// The tunnel already holds tunnel.control throughout its lifetime. The app
+// follows that lock even when it has no signed-in control session.
+func (a *mobileAgent) reconcileLocalAPI() {
+	a.apiMu.Lock()
+	defer a.apiMu.Unlock()
+	a.mu.Lock()
+	want := a.started && !a.background
+	home := a.homeDir
+	a.mu.Unlock()
+	if want && !isAppExtensionProcess() {
+		passive, err := tunnelOwnsControl(home)
+		want = err == nil && !passive
+	}
+	if !want {
+		if a.api != nil {
+			_ = a.api.Close()
+			a.api = nil
+		}
+		return
+	}
+	if a.api == nil {
+		next := a.newLocalAPIServer()
+		if err := next.Start(); err == nil {
+			a.api = next
 		}
 	}
+}
 
-	interval := 3 * time.Second
-	if isAppExtensionProcess() {
-		interval = 10 * time.Second
-	}
-
-	a.tasks.Go(func(ctx context.Context) {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if !canBindLocalAPI(mynetd.DefaultLocalAPI) {
-					continue
-				}
-				next := a.newLocalAPIServer()
-				if err := next.Start(); err != nil {
-					continue
-				}
-				select {
-				case <-ctx.Done():
-					_ = next.Close()
-					return
-				default:
-				}
-				a.mu.Lock()
-				if a.started {
-					a.api = next
-					a.mu.Unlock()
-					return
-				}
-				a.mu.Unlock()
-				_ = next.Close()
+func (a *mobileAgent) watchLocalAPI(ctx context.Context) {
+	// Retry promptly during handoff. Once bound the extension holds the
+	// exclusive lock until Stop, so it needs no further polling.
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			a.reconcileLocalAPI()
+			a.apiMu.Lock()
+			bound := a.api != nil
+			a.apiMu.Unlock()
+			if isAppExtensionProcess() && bound {
 				return
 			}
+			delay := 500 * time.Millisecond
+			if isAppExtensionProcess() {
+				delay = 200 * time.Millisecond
+			}
+			timer.Reset(delay)
 		}
-	})
+	}
 }
 
 func (a *mobileAgent) isStarted() bool {
@@ -403,17 +419,14 @@ func (a *mobileAgent) Stop() {
 		return
 	}
 	a.started = false
-	api, tasks := a.api, a.tasks
-	a.api = nil
+	tasks := a.tasks
 	a.tasks = nil
 	a.mu.Unlock()
 	tasks.Stop()
+	a.reconcileLocalAPI()
 	a.control.Stop()
 	a.dropControl()
 	globalSmartDNS.Stop()
-	if api != nil {
-		_ = api.Close()
-	}
 }
 
 func (a *mobileAgent) syncBundleNow(ctx context.Context, force bool) (string, string, bool, error) {

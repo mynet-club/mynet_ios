@@ -7,6 +7,7 @@ extern "C" {
 
 void MynetFreeString(char* ptr);
 char* MynetAgentStart(char* homeDirC, char* defaultGatewayC, char* deviceNameC);
+void MynetAgentSetBackground(int background);
 void MynetAgentStop(void);
 char* MynetAgentSetGateway(char* gatewayC);
 char* MynetAgentLogin(char* emailC, char* passwordC, char* tenantC);

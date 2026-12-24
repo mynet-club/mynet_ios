@@ -52,6 +52,11 @@ func MynetAgentStart(homeDirC, defaultGatewayC, deviceNameC *C.char) *C.char {
 	return toCJSON(map[string]any{"ok": true, "local_api": mynetd.DefaultLocalAPI})
 }
 
+//export MynetAgentSetBackground
+func MynetAgentSetBackground(background C.int) {
+	globalAgent.setBackground(background != 0)
+}
+
 //export MynetAgentStop
 func MynetAgentStop() {
 	globalAgent.Stop()

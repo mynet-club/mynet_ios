@@ -88,3 +88,11 @@ iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN �
 - **8096 后台连续可达未通过**。扩展通过 TCP connect 探测 127.0.0.1:8096，仅 305/560 成功。未记录 errno 或 HTTP 响应，不能判定是端口移交、探测开销还是系统限制。下轮分别记录监听进程、错误码、HTTP 状态和前后台时间线。
 - footprint 采样峰值为扩展 13,780,712 B、App 27,805,488 B。不能推断长期挂起、内存压力与 Jetsam 安全。未验真实账号切换、同身份重新认领或跨进程 A→B→A。
 - 已清除设备探针，覆盖恢复原签名 0.1.0(1) 并启动，未留扩展。证据在本机 /private/tmp/p65ios.STeoVL 的 takeover/resumed.txt、cycle/cycle{1,2}-{start,stop}.txt、cycle/cycle.log 与 cycle/final-evaluation.json。初评包含两个失败项，修正双活比对窗口后仍保留 8096 异常。早期锁屏尝试的 trial.log 被执行者重试覆盖，无法复核该次原始日志。
+
+### P6.5 补验：8096 随 PacketTunnel 交接（2026-12-24）
+
+原实现两进程先抢先得，主 App 启动监听后不会因扩展持锁而让出端口。挂起期间 TCP 握手也不能证明 App 可以处理 HTTP。旧探针未记录 errno，无法逐次归因。新实现复用 tunnel.control，App 进入后台主动关闭监听，前台仅在扩展未持锁时重新接管。扩展直接尝试 bind，停止时先关监听再放锁。无 VPN 时 App 后台不承诺提供服务。Swift 只传场景生命周期。
+
+- 隔离测试见 agent_bridge/localapi_reconcile_test.go。首轮真机观察到同一 App PID 6381 在扩展退出后恢复监听。交接阶段仍有 6 次连接拒绝，未实现零间隙。证据 /private/tmp/p65iosdiag.yarr7M/after-auto-stop.log。
+- 第二轮真机 /private/tmp/p65iosdiag2.XqRj1s/after-return-60s.log，04:26:09 至 04:27:10 UTC。扩展 PID 6395 持有 8096，61 秒 610/610 次 TCP 成功，socket/connect errno 均 0。WS、心跳持续，beat 推进，rev=1。HTTP 状态每 5 秒异步刷新，采样值均为 200，未单独计数。停止并重启 App 后 PID 6408 重获监听。已清理探针并恢复原签名 0.1.0(1)，无扩展残留。
+- 仅同一租户内已授权身份可参与业务切换。当前未找到第二个可安全切换的身份或节点。禁止跨租户连接，排除该测试。
