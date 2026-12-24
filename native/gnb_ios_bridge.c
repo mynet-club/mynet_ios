@@ -26,6 +26,7 @@
 
 #include "gnb.h"
 #include "gnb_core.h"
+#include "gnb_node.h"
 #include "gnb_conf_file.h"
 #include "gnb_log.h"
 #include "gnb_address.h"
@@ -135,6 +136,17 @@ static void install_signals(void) {
     sa.sa_flags = 0;
     sigaction(SIGALRM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+}
+
+// Index workers check their stop flag only between batches. Skip pending
+// paced sends once the extension requests stop, including a socket rebind.
+// The core remains alive until every worker has actually exited.
+void gnb_ios_index_send(gnb_core_t *core, gnb_address_t *address,
+                        gnb_payload16_t *payload, uint32_t interval_usec) {
+    if (core->ctl_block->core_zone->gnb_core_flag != GNB_CORE_FLAG_START) {
+        return;
+    }
+    gnb_send_to_address_through_all_sockets(core, address, payload, interval_usec);
 }
 
 static void *ios_primary_loop(void *arg) {

@@ -34,14 +34,15 @@ var (
 )
 
 type mobileAgent struct {
-	life    sync.Mutex
-	mu      sync.Mutex
-	started bool
-	homeDir string
-	api     *localapi.Server
-	tasks   *embedded.Tasks
-	cliMu   sync.Mutex
-	control embedded.Runtime
+	life           sync.Mutex
+	mu             sync.Mutex
+	started        bool
+	homeDir        string
+	api            *localapi.Server
+	tasks          *embedded.Tasks
+	cliMu          sync.Mutex
+	control        embedded.Runtime
+	releaseControl func()
 }
 
 var globalAgent = &mobileAgent{}
@@ -234,11 +235,21 @@ func (a *mobileAgent) Start(homeDir, defaultGateway, deviceName string) error {
 	if err := a.seedHost(defaultGateway); err != nil {
 		return err
 	}
-	if err := a.control.Start(embedded.Config{DeviceName: deviceName, Platform: "ios", Interface: "tun0", LockProjection: a.lockProjection, Apply: func() error {
+	if isAppExtensionProcess() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		release, err := a.lockFile(ctx, "tunnel.control")
+		if err != nil {
+			return err
+		}
+		a.releaseControl = release
+	}
+	if err := a.control.Start(embedded.Config{EnterControl: controlHandoff(homeDir, isAppExtensionProcess()), Shared: func() (embedded.SharedState, error) { return sharedState(homeDir, isAppExtensionProcess()) }, DeviceName: deviceName, Platform: "ios", Interface: "tun0", LockProjection: a.lockProjection, Apply: func() error {
 		a.cliMu.Lock()
 		defer a.cliMu.Unlock()
 		return mynet.ApplyFromActive(false)
 	}}); err != nil {
+		a.dropControl()
 		return err
 	}
 	globalSmartDNS.InitFromHome(homeDir)
@@ -398,6 +409,7 @@ func (a *mobileAgent) Stop() {
 	a.mu.Unlock()
 	tasks.Stop()
 	a.control.Stop()
+	a.dropControl()
 	globalSmartDNS.Stop()
 	if api != nil {
 		_ = api.Close()
@@ -458,4 +470,11 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+func (a *mobileAgent) dropControl() {
+	if a.releaseControl != nil {
+		a.releaseControl()
+		a.releaseControl = nil
+	}
 }

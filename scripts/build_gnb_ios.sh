@@ -178,6 +178,10 @@ for src in "${SOURCES[@]}"; do
   obj="${OBJ_DIR}/${parent}_${base}.o"
   case "${src}" in
     "${NATIVE_DIR}"/*) EXTRA_CFLAGS=("${CFLAGS_NATIVE[@]}") ;;
+    */gnb_index_worker.c|*/gnb_secure_index_worker.c)
+      # The extension cannot drain an entire paced discovery batch at stop.
+      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=gnb_ios_index_send)
+      ;;
     *)                EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}") ;;
   esac
   "${CC}" ${ARCH_FLAGS} "${CFLAGS_COMMON[@]}" "${EXTRA_CFLAGS[@]}" -c "${src}" -o "${obj}"

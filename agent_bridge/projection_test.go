@@ -31,3 +31,28 @@ func TestAppGroupProjectionLock(t *testing.T) {
 	}
 	unlock()
 }
+
+func TestTunnelOwnership(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(home+"/var", 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(tunnel, passive bool) {
+		t.Helper()
+		st, err := sharedState(home, tunnel)
+		if err != nil || st.Passive != passive {
+			t.Fatal(st, err)
+		}
+		t.Logf("tunnel=%v passive=%v", tunnel, passive)
+	}
+	check(false, false)
+	a := mobileAgent{homeDir: home}
+	release, err := a.lockFile(context.Background(), "tunnel.control")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(false, true)
+	check(true, false)
+	release()
+	check(false, false)
+}

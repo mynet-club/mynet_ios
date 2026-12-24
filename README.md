@@ -64,3 +64,18 @@ GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build
 - AgentStateSnapshot 携带进程内 generation。PacketTunnel 在异步设置网络前核对节点并捕获代次，定时器和停止上报通过 MynetAgentUpdateVpnStatsV2 传回。代次 0 或过期时不更新运行时。请成套重建静态库、native/mynet_agent.h 对应的调用端与扩展。
 - Mac race 的 4 个桥接用例通过，含两个独立文件描述符争锁、取消和释放后重获。代理测试改用回环动态端口，与 Android 并行通过。make build-agent-ios、build-lib-ios、generate-xcodeproj 后，Xcode Debug generic/platform=iOS、CODE_SIGNING_ALLOWED=NO 构建成功，主程序和内嵌扩展均为 arm64，静态库导出 V2 符号。
 - 尚未在 iPhone 验证实际并发、挂起唤醒、凭据、连接归属及 Jetsam 预算。本机无可用模拟器设备。完整边界和后续计划见 mynet_agent/docs/EMBEDDED_RUNTIME_P6.md。
+
+## P6.4 双进程控制权和退出（2026-12-24）
+
+App 与 PacketTunnel 使用同一版本的 Agent 静态库。App Group 的 var/tunnel.control 独占锁由扩展持有，控制面任务退出后释放。App 持有自动控制权期间创建 var/app.control 标记，交接完成后删除；扩展最多等 3 秒，进程挂起、崩溃时仍能继续启动。App 每 2 秒检查共享状态，扩展运行时保留手动操作，停止自动 WS、心跳和后台拉取。先到的 VPN 状态通知等待交接，localapi 按独立的端口重试策略接管。App 处于被动状态时自身 WS 断开不代表隧道离线。
+
+共享身份变更由 projection.lock 串行，公共 Agent 以 var/identity.epoch 拦截同身份重新认领和 A→B→A 的旧任务。不要互传两个进程各自的 generation。未启用 iOS UTC 数据面。
+
+iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN 后 App 被动、扩展 WS 和心跳在线。结束主 App 后扩展独立上报，重新打开 App 未抢占。8096 在主进程退出后有约 7 秒连接空窗，随后扩展接管。接管短测扩展 phys_footprint 峰值约 12.9 MiB，不代表 Jetsam 压测通过。
+
+首次停止耗时约 20 秒，未按计划重连。阶段计时发现 primary worker 已退出，index worker 仍在处理成批的定时发送。构建脚本仅将普通和安全索引线程的这类发送接入 native/gnb_ios_bridge.c 的 gnb_ios_index_send。在 core 请求停止后跳过剩余发送，仍等待工作线程退出，再释放核心、停止 Agent。未改第三方源码、协议或运行时发送间隔。
+
+- Mac 两个进程共享目录，App → 扩展 → App 三段自动 WS、心跳、拉取累计各 3 次，WS 峰值 1。主机 tests/index_stop.c 覆盖运行、停止 1024 次抑制及重新运行。两个 arm64 索引对象均引用桥接入口。
+- iPhone 诊断包连续两次停止均命中取消分支，停止入口到完成前分别 637 ms、414 ms。回归使用临时探针，原签名包按同版本备份覆盖恢复，不卸载。物理网络切换、系统强制挂起、真实换账号与长期资源回收仍需独立验证。
+- 最终仅加 Swift 观测，双库与签名构建一致。主程序同 PID 前台→后台→前台，交接期 3 个样本均无提前 WS 或心跳，扩展在线后 revision=1。停止约 504 ms，锁释放后 App 重新连接。9 项断言通过，扩展峰值约 13.1 MiB。恢复包为同版本签名备份，无法逐字节对照设备原安装包。
+- 构建须同时更新 Go 和 C 静态库，再生成工程并构建 App 与内嵌扩展。仅更新 Go 库不会带入停止修复。测试范围与本地原始证据索引见 mynet_agent/docs/EMBEDDED_RUNTIME_P6.md。
