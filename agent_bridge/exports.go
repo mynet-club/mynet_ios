@@ -151,32 +151,7 @@ func MynetAgentListNodes() *C.char {
 
 //export MynetAgentClaimNode
 func MynetAgentClaimNode(nodeIDC *C.char) *C.char {
-	nodeID := strings.TrimSpace(C.GoString(nodeIDC))
-	if nodeID == "" {
-		return errResp("node_id 不能为空")
-	}
-	stdout, stderr, rc, generation := globalAgent.changeIdentity([]string{"node", "claim", nodeID}, "")
-	if rc != 0 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(stdout)
-		}
-		return errResp(msg)
-	}
-	// Apply bundle & trigger WS/heartbeat reload
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	nid, confDir, updated, serr := globalAgent.control.SyncGeneration(ctx, generation, true)
-	if serr != nil {
-		return errResp("认领成功但拉取配置包失败: " + serr.Error())
-	}
-	return toCJSON(map[string]any{
-		"ok":       true,
-		"node_id":  nid,
-		"conf_dir": confDir,
-		"updated":  updated,
-		"output":   strings.TrimSpace(stdout),
-	})
+	return toCJSON(globalAgent.control.ClaimNode(C.GoString(nodeIDC), globalAgent.changeIdentity))
 }
 
 // MynetAgentClaimProbe 在**不消费 token**的前提下回答：这个载荷要绑定哪个节点、本机是否已有它的密钥。
@@ -185,7 +160,7 @@ func MynetAgentClaimNode(nodeIDC *C.char) *C.char {
 //export MynetAgentClaimProbe
 func MynetAgentClaimProbe(rawInputC *C.char) *C.char {
 	raw := C.GoString(rawInputC)
-	gw, token, nodeID := parseClaimInput(raw)
+	gw, token, nodeID := embedded.ParseClaimInput(raw, canonicalGatewayURL)
 	if len(token) != 64 {
 		return errResp("未识别到有效的 64 位配对码 / 二维码 Token")
 	}
@@ -218,53 +193,7 @@ func MynetAgentClaimTokenForce(rawInputC *C.char) *C.char {
 }
 
 func doClaimToken(raw string, rebuildKeys bool) *C.char {
-	gw, token, nodeID := parseClaimInput(raw)
-	if len(token) != 64 {
-		return errResp("未识别到有效的 64 位配对码 / 二维码 Token")
-	}
-	argv := []string{"node", "claim", "--token", token, "--vpn-type", "gnb"}
-	if nodeID != "" {
-		argv = append(argv, "--node", nodeID)
-	}
-	if rebuildKeys {
-		argv = append(argv, "--rebuild-keys")
-	}
-	stdout, stderr, rc, generation := globalAgent.changeIdentity(argv, gw)
-	if rc == 3 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = "该设备已在本机绑定过，重建会替换旧私钥并使旧设备/对端失联"
-		}
-		return toCJSON(map[string]any{
-			"ok":            false,
-			"needs_confirm": true,
-			"node_id":       nodeID,
-			"error":         msg,
-		})
-	}
-	if rc != 0 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(stdout)
-		}
-		return errResp(msg)
-	}
-	// Immediately pull bundle using the newly minted node keypair & render gnb conf
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	nid, confDir, updated, serr := globalAgent.control.SyncGeneration(ctx, generation, true)
-
-	if serr != nil {
-		return errResp("认领成功但拉取配置包失败: " + serr.Error())
-	}
-	return toCJSON(map[string]any{
-		"ok":       true,
-		"gateway":  gw,
-		"node_id":  nid,
-		"conf_dir": confDir,
-		"updated":  updated,
-		"output":   strings.TrimSpace(stdout),
-	})
+	return toCJSON(globalAgent.control.ClaimToken(raw, rebuildKeys, false, canonicalGatewayURL, globalAgent.changeIdentity))
 }
 
 //export MynetAgentSyncBundle
