@@ -179,6 +179,7 @@ func (a *mobileAgent) startLocked(homeDir, defaultGateway, deviceName string) er
 		}
 	}
 	_ = os.Setenv("MYNET_HOME", homeDir)
+	config.MigrateLegacyModeFile(homeDir)
 	_ = logger.InitFromEnv()
 	mynet.GNBProxySupported = func() (bool, string) {
 		return true, "embedded libgnb_ios.a (p2-route-proxy)"
