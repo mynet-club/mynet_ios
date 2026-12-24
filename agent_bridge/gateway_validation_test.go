@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"strings"
 	"testing"
 )
@@ -43,11 +42,8 @@ func TestSyncBundleUnboundFriendlyError(t *testing.T) {
 	t.Setenv("MYNET_HOME", t.TempDir())
 	t.Setenv("MYNET_GATEWAYS", "")
 	a := &mobileAgent{}
-	_, _, _, err := a.syncBundleNow(context.Background(), true)
-	if err == nil {
-		t.Fatal("expected error for unbound device")
-	}
-	if !strings.Contains(err.Error(), "尚未绑定设备") {
-		t.Fatalf("expected friendly unbound error, got %v", err)
+	resp := a.control.SyncResult(true)
+	if resp["ok"] != false || !strings.Contains(resp["error"].(string), "尚未绑定设备") {
+		t.Fatal("missing friendly unbound error")
 	}
 }

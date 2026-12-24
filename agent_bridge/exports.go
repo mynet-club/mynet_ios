@@ -6,20 +6,13 @@ package main
 import "C"
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 	"strings"
-	"time"
 	"unsafe"
 
 	"github.com/mynet-club/mynet_agent/mynet"
 	"github.com/mynet-club/mynet_agent/mynetd"
 	"github.com/mynet-club/mynet_agent/mynetd/embedded"
-	"github.com/mynet-club/mynet_agent/shared/creds"
-	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
 func toCJSON(v any) *C.char {
@@ -84,69 +77,17 @@ func MynetAgentSetGateway(gatewayC *C.char) *C.char {
 
 //export MynetAgentLogin
 func MynetAgentLogin(emailC, passwordC, tenantC *C.char) *C.char {
-	email := strings.TrimSpace(C.GoString(emailC))
-	password := C.GoString(passwordC)
-	tenant := strings.TrimSpace(C.GoString(tenantC))
-	if email == "" || password == "" {
-		return errResp("邮箱和密码不能为空")
-	}
-	args := []string{"auth", "login", "--email", email, "--password", password}
-	if tenant != "" {
-		args = append(args, "--tenant", tenant)
-	}
-	stdout, stderr, rc := globalAgent.runMynet(args)
-	if rc != 0 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(stdout)
-		}
-		return errResp(msg)
-	}
-	c := creds.LoadCredential()
-	resp := map[string]any{
-		"ok":     true,
-		"output": strings.TrimSpace(stdout),
-	}
-	if c != nil {
-		resp["email"] = c.UserEmail
-		resp["tenant_id"] = c.TenantID
-	}
-	return toCJSON(resp)
+	return toCJSON(embedded.Login(C.GoString(emailC), C.GoString(passwordC), C.GoString(tenantC), globalAgent.runMynet))
 }
 
 //export MynetAgentLogout
 func MynetAgentLogout() *C.char {
-	stdout, stderr, rc := globalAgent.runMynet([]string{"auth", "logout"})
-	if rc != 0 {
-		msg := strings.TrimSpace(stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(stdout)
-		}
-		return errResp(msg)
-	}
-	return toCJSON(map[string]any{"ok": true})
+	return toCJSON(embedded.Logout(globalAgent.runMynet))
 }
 
 //export MynetAgentListNodes
 func MynetAgentListNodes() *C.char {
-	hc := &http.Client{Timeout: 15 * time.Second}
-	resp, err := hc.Get("http://" + mynetd.DefaultLocalAPI + "/api/v1/config/cloud")
-	if err != nil {
-		return errResp("请求本机 localapi 失败: " + err.Error())
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return errResp("读取节点列表失败: " + err.Error())
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errResp(fmt.Sprintf("获取节点列表失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body))))
-	}
-	var parsed any
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return errResp("解析节点列表失败: " + err.Error())
-	}
-	return toCJSON(map[string]any{"ok": true, "data": parsed})
+	return toCJSON(embedded.ListNodes())
 }
 
 //export MynetAgentClaimNode
@@ -159,23 +100,7 @@ func MynetAgentClaimNode(nodeIDC *C.char) *C.char {
 //
 //export MynetAgentClaimProbe
 func MynetAgentClaimProbe(rawInputC *C.char) *C.char {
-	raw := C.GoString(rawInputC)
-	gw, token, nodeID := embedded.ParseClaimInput(raw, canonicalGatewayURL)
-	if len(token) != 64 {
-		return errResp("未识别到有效的 64 位配对码 / 二维码 Token")
-	}
-	keyPath := ""
-	if nodeID != "" {
-		keyPath = mynet.LocalNodeKeyPath(nodeID)
-	}
-	return toCJSON(map[string]any{
-		"ok":            true,
-		"gateway":       gw,
-		"node_id":       nodeID,
-		"has_local_key": keyPath != "",
-		"key_path":      keyPath,
-		"can_precheck":  nodeID != "",
-	})
+	return toCJSON(embedded.ClaimProbe(C.GoString(rawInputC), canonicalGatewayURL, mynet.LocalNodeKeyPath))
 }
 
 // MynetAgentClaimToken 零登录认领：本机已有该设备时**不会覆盖**，而是返回 needs_confirm。
@@ -198,19 +123,7 @@ func doClaimToken(raw string, rebuildKeys bool) *C.char {
 
 //export MynetAgentSyncBundle
 func MynetAgentSyncBundle(forceC C.int) *C.char {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	nid, confDir, updated, err := globalAgent.syncBundleNow(ctx, forceC != 0)
-	if err != nil {
-		return errResp(err.Error())
-	}
-	return toCJSON(map[string]any{
-		"ok":              true,
-		"node_id":         nid,
-		"conf_dir":        confDir,
-		"updated":         updated,
-		"bundle_revision": globalAgent.control.Status().BundleRevision,
-	})
+	return toCJSON(globalAgent.control.SyncResult(forceC != 0))
 }
 
 //export MynetAgentUpdateVpnStatsV2
@@ -229,47 +142,7 @@ func MynetAgentUpdateVpnStatsV2(generation C.longlong, runningC C.int, localIPC 
 
 //export MynetAgentGetState
 func MynetAgentGetState() *C.char {
-	mode, tenantID, nodeID := readActiveMode()
-	confDir := resolveNodeConfDir(nodeID)
-	cred := creds.LoadCredential()
-	gws, _, _ := utils.ResolveGateways()
-	gw := ""
-	if len(gws) > 0 {
-		gw = gws[0]
-	}
-
-	st := globalAgent.control.Status()
-	if st.Node != nodeID || st.Tenant != tenantID || (cred != nil && cred.UserID != st.Account) || (cred == nil && st.Account != "") {
-		st = embedded.Status{}
-	}
-	email := ""
-	loggedIn := false
-	if cred != nil && cred.Token != "" {
-		loggedIn = true
-		email = cred.UserEmail
-		if tenantID == "" {
-			tenantID = cred.TenantID
-		}
-	}
-
-	return toCJSON(map[string]any{
-		"ok":                true,
-		"started":           globalAgent.isStarted(),
-		"gateway":           gw,
-		"ws_connected":      st.Connected,
-		"logged_in":         loggedIn,
-		"email":             email,
-		"mode":              mode,
-		"tenant_id":         tenantID,
-		"node_id":           nodeID,
-		"conf_dir":          confDir,
-		"heartbeat_ok":      st.HeartbeatOK,
-		"last_heartbeat_at": st.LastHeartbeatAt,
-		"observed_ip":       st.ObservedIP,
-		"bundle_revision":   st.BundleRevision,
-		"generation":        st.Generation,
-		"last_error":        st.LastError,
-	})
+	return toCJSON(globalAgent.control.State(globalAgent.isStarted()))
 }
 
 //export MynetDnsShouldProxy

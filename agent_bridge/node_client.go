@@ -1,57 +1,12 @@
 package main
 
 import (
-	"encoding/json"
+	"github.com/mynet-club/mynet_agent/shared/utils"
 	"net"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/mynet-club/mynet_agent/shared/config"
-	"github.com/mynet-club/mynet_agent/shared/utils"
 )
-
-func readActiveMode() (mode, tenantID, nodeID string) {
-	home := os.Getenv("MYNET_HOME")
-	if home == "" {
-		return "", "", ""
-	}
-	config.MigrateLegacyModeFile(home)
-	raw, err := os.ReadFile(filepath.Join(home, "conf", "mode.json"))
-	if err != nil {
-		return "", "", ""
-	}
-	var m struct {
-		Mode   string `json:"mode"`
-		Active struct {
-			TenantID string `json:"tenant_id"`
-			NodeID   string `json:"node_id"`
-		} `json:"active"`
-	}
-	if json.Unmarshal(raw, &m) != nil {
-		return "", "", ""
-	}
-	return strings.TrimSpace(m.Mode), strings.TrimSpace(m.Active.TenantID), strings.TrimSpace(m.Active.NodeID)
-}
-
-func resolveNodeConfDir(nodeID string) string {
-	if nodeID == "" {
-		_, _, nodeID = readActiveMode()
-	}
-	if nodeID == "" {
-		return ""
-	}
-	if dir, err := utils.NodeRuntimeDir(utils.NodeFormOnline, nodeID); err == nil {
-		if _, err := os.Stat(filepath.Join(dir, "node.conf")); err == nil {
-			return dir
-		}
-		// Return expected dir even before first apply so caller knows target path
-		return dir
-	}
-	return ""
-}
 
 func canonicalGatewayURL(raw string) string {
 	s := strings.TrimSpace(raw)
