@@ -1,6 +1,7 @@
 import Foundation
 
 struct AgentStateSnapshot {
+    var generation: Int64 = 0
     var started = false
     var gateway = ""
     var wsConnected = false
@@ -24,6 +25,7 @@ struct AgentStateSnapshot {
         loggedIn = (raw["logged_in"] as? Bool) ?? false
         email = (raw["email"] as? String) ?? ""
         tenantId = (raw["tenant_id"] as? String) ?? ""
+        generation = (raw["generation"] as? NSNumber)?.int64Value ?? 0
         nodeId = (raw["node_id"] as? String) ?? ""
         confDir = (raw["conf_dir"] as? String) ?? ""
         heartbeatOk = (raw["heartbeat_ok"] as? Bool) ?? false
@@ -84,26 +86,18 @@ enum AgentBridge {
                               defaultGateway: String = AgentBridge.defaultGateway,
                               deviceName: String = "ios") -> [String: Any] {
         startLock.lock()
-        if started {
-            startLock.unlock()
-            return getStateRaw()
-        }
-        startLock.unlock()
-
+        defer { startLock.unlock() }
+        if started { return getStateRaw() }
         let resp = start(homeDir: homeDir.path, defaultGateway: defaultGateway, deviceName: deviceName)
-        if (resp["ok"] as? Bool) == true {
-            startLock.lock()
-            started = true
-            startLock.unlock()
-        }
+        started = (resp["ok"] as? Bool) == true
         return resp
     }
 
     static func stop() {
-        stopRaw()
         startLock.lock()
+        defer { startLock.unlock() }
+        stopRaw()
         started = false
-        startLock.unlock()
     }
 
     private static func stopRaw() {
@@ -172,10 +166,10 @@ enum AgentBridge {
         })
     }
 
-    static func updateVpnStats(running: Bool, localIp: String, peersOnline: Int, peersTotal: Int, rx: Int64, tx: Int64) {
+    static func updateVpnStats(generation: Int64, running: Bool, localIp: String, peersOnline: Int, peersTotal: Int, rx: Int64, tx: Int64) {
         callLock.lock()
         withMutableCString(localIp) { ip in
-            MynetAgentUpdateVpnStats(running ? 1 : 0, ip, Int32(peersOnline), Int32(peersTotal), rx, tx)
+            MynetAgentUpdateVpnStatsV2(generation, running ? 1 : 0, ip, Int32(peersOnline), Int32(peersTotal), rx, tx)
         }
         callLock.unlock()
     }

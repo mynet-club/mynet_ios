@@ -11,6 +11,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var rebindWorkItem: DispatchWorkItem?
     private let controlQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.control")
     private let statusQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.status")
+    private var agentGeneration: Int64 = 0
     private var statusTimer: DispatchSourceTimer?
     private var activeMode: GnbRouteMode = .rule
     private var activeSpec: GnbTunSpec?
@@ -43,7 +44,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if (agentState["ok"] as? Bool) != true {
                 logger.error("agent start warning: \(String(describing: agentState["error"]), privacy: .public)")
             }
-            _ = AgentBridge.dnsInit(homeDir: AppGroupPaths.homeURL.path)
+            let session = AgentBridge.getState()
 
             let confDir: URL
             if let raw = options?[GnbTunnelOptions.confDir] as? String, !raw.isEmpty {
@@ -53,6 +54,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let modeOverride = (options?[GnbTunnelOptions.mode] as? String).map { GnbRouteMode.from($0) }
             let spec = try GnbConfigParser.parseAndValidate(confDir: confDir, modeOverride: modeOverride)
+            // Capture once, before any asynchronous tunnel setup. A timer from
+            // this tunnel must never report against a replacement account.
+            let generation = session.nodeId == String(spec.nodeId) ? session.generation : 0
+            agentGeneration = generation
             activeMode = spec.routeMode
             try? FileManager.default.removeItem(at: AppGroupPaths.peersJSONURL)
             GnbStatusStore.writeStatus(GnbStatusPayload(
@@ -124,7 +129,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     self.startedAt = Int64(Date().timeIntervalSince1970)
                     self.startPathMonitor()
-                    self.startStatusReporter(spec: spec, confDir: confDir)
+                    self.startStatusReporter(generation: generation)
                     self.appendTunnelLog("started nodeId=\(spec.nodeId) mode=\(spec.routeMode.rawValue) mtu=\(Self.tunnelMTU(spec.mtu))")
                     self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), configuredMtu=\(spec.mtu), effectiveMtu=\(Self.tunnelMTU(spec.mtu)))")
                     completionHandler(nil)
@@ -141,7 +146,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func failStart(_ error: Error, _ completionHandler: @escaping (Error?) -> Void) {
         GnbStatusStore.writeLastError(error.localizedDescription)
-        AgentBridge.updateVpnStats(running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
+        AgentBridge.updateVpnStats(generation: self.agentGeneration, running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
         AgentBridge.stop()
         completionHandler(error)
     }
@@ -150,6 +155,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.info("stopTunnel reason=\(reason.rawValue)")
         statusTimer?.cancel()
         statusTimer = nil
+        // Drain an in-flight reporter before publishing the stopped state.
+        statusQueue.sync {}
 
         controlQueue.async { [weak self] in
             guard let self else {
@@ -171,7 +178,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.flowBridge?.closeGnbEnd()
             self.flowBridge = nil
             self.startedAt = 0
-            AgentBridge.updateVpnStats(running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
+            AgentBridge.updateVpnStats(generation: self.agentGeneration, running: false, localIp: "", peersOnline: 0, peersTotal: 0, rx: 0, tx: 0)
             AgentBridge.stop()
             GnbStatusStore.writeStatus(GnbStatusPayload(
                 running: false,
@@ -231,7 +238,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Status reporter
 
-    private func startStatusReporter(spec: GnbTunSpec, confDir: URL) {
+    private func startStatusReporter(generation: Int64) {
         statusTimer?.cancel()
         statusQueue.async { [weak self] in
             self?.lastWrittenStatusData = nil
@@ -256,7 +263,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 if status.running {
                     AgentBridge.updateVpnStats(
-                        running: true,
+                        generation: generation, running: true,
                         localIp: status.ip4 ?? "",
                         peersOnline: Int(status.peersOnline ?? 0),
                         peersTotal: Int(status.peersTotal ?? 0),
@@ -268,7 +275,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         statusTimer = timer
         timer.resume()
-        _ = confDir
     }
 
     private func currentStatusPayload(useSharedBuffer: Bool = false) -> GnbStatusPayload {

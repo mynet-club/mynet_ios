@@ -54,3 +54,13 @@ GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build
 - 如使用其他团队，请在 `gnb_ios/project.yml` / Xcode 工程中修改 `DEVELOPMENT_TEAM`。确保 App ID（`club.mynet.gnb`、`club.mynet.gnb.tunnel`）已开启 App Groups（`group.club.mynet.ios`）与 Network Extensions（Packet Tunnel）。
 - 验证 `PacketTunnel` 在真机启动：GNB 数据面建链、`status.json` / `peers.json` 刷新、Wi-Fi ↔ 5G 切换触发 `REBIND`、息屏保活与内存占用。
 - 验证扫码认领 / 账号登录 / 网关切换 / 代理出口 / 自定义域名 / 云端域名刷新在真实网关下的端到端行为。
+
+## P6.3 公共控制面（2026-12-24）
+
+依赖 mynet_agent fcd3b11。App 和 PacketTunnel 各自持有进程内 embedded.Runtime，复用 Android 的 WS、心跳、设备上报、配置同步和任务停止语义。原生侧保留 App Group、扩展内存限制、localapi 端口接管、隧道、DNS 和代理适配。API 负责业务判定，公共 Agent 负责调用和同步，UTC/GNB 继续负责策略和数据面。本次未接入 iOS 嵌入式 utcd。
+
+- 登录、登出、网关和认领通过 ChangeGeneration 停止旧代，再修改身份。认领后使用同一代次拉取，失败不再回退应用旧缓存。停止时等待控制面、DNS 刷新及 localapi 重试任务退出。
+- 主 App 和扩展在共享容器 var/projection.lock 上协调节点切换与配置提交。启动初始化与身份变更最多等锁 3 秒，下载后使用请求上下文等锁。竞争者已替换配置时拒绝迟到结果。锁不合并两个进程的 WS，也不提供跨进程全局代次。
+- AgentStateSnapshot 携带进程内 generation。PacketTunnel 在异步设置网络前核对节点并捕获代次，定时器和停止上报通过 MynetAgentUpdateVpnStatsV2 传回。代次 0 或过期时不更新运行时。请成套重建静态库、native/mynet_agent.h 对应的调用端与扩展。
+- Mac race 的 4 个桥接用例通过，含两个独立文件描述符争锁、取消和释放后重获。代理测试改用回环动态端口，与 Android 并行通过。make build-agent-ios、build-lib-ios、generate-xcodeproj 后，Xcode Debug generic/platform=iOS、CODE_SIGNING_ALLOWED=NO 构建成功，主程序和内嵌扩展均为 arm64，静态库导出 V2 符号。
+- 尚未在 iPhone 验证实际并发、挂起唤醒、凭据、连接归属及 Jetsam 预算。本机无可用模拟器设备。完整边界和后续计划见 mynet_agent/docs/EMBEDDED_RUNTIME_P6.md。

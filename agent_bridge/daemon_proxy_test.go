@@ -41,7 +41,7 @@ func TestSetProxyPolicyIOSWiring(t *testing.T) {
 	}
 
 	a := &mobileAgent{homeDir: home}
-	srv := localapi.NewServer(localapi.Config{Listen: "127.0.0.1:18096"})
+	srv := localapi.NewServer(localapi.Config{Listen: "127.0.0.1:0"})
 	srv.Ops = a.opsForLocalAPI
 	srv.ProxyLoad = config.LoadProxyIntent
 	srv.ProxySave = config.SaveProxyIntent
@@ -61,7 +61,7 @@ func TestSetProxyPolicyIOSWiring(t *testing.T) {
 	defer srv.Close()
 
 	payload := `{"policy":{"enabled":true,"local_only":true,"role":"client","region":"domestic","policy":"whitelist","exits":[{"node_id":"4997342800601732","weight":100,"order":1,"enabled":true,"via":"10.182.236.180"}]}}`
-	resp, err := http.Post("http://127.0.0.1:18096/api/v1/plugin/proxy", "application/json", bytes.NewBufferString(payload))
+	resp, err := http.Post("http://"+srv.Addr()+"/api/v1/plugin/proxy", "application/json", bytes.NewBufferString(payload))
 	if err != nil {
 		t.Fatal(err)
 	}

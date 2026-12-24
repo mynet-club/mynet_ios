@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mynet-club/mynet_agent/mynetd/bundle"
+	"github.com/mynet-club/mynet_agent/mynetd/embedded"
 )
 
 const proxyDomainsURL = "https://ctl.mynet.club/d/plugins/mp/proxy-domains.txt"
@@ -36,8 +40,9 @@ var fallbackProxyDomains = []string{
 }
 
 type smartDNSMatcher struct {
+	fetchMu            sync.Mutex
 	mu                 sync.RWMutex
-	refreshOnce        sync.Once
+	tasks              *embedded.Tasks
 	homeDir            string
 	domains            map[string]struct{}
 	customProxyDomains map[string]struct{}
@@ -85,18 +90,30 @@ func (m *smartDNSMatcher) InitFromHome(homeDir string) {
 	if homeDir == "" {
 		return
 	}
+	m.Stop()
+	tasks := embedded.NewTasks()
 	m.mu.Lock()
+	m.tasks = tasks
 	m.homeDir = homeDir
 	m.mu.Unlock()
 
 	cachePath := filepath.Join(homeDir, "var", "proxy", "proxy-domains.txt")
 	if raw, err := os.ReadFile(cachePath); err == nil && len(raw) > 64 {
 		m.loadBaseline(strings.Split(string(raw), "\n"))
+	} else {
+		m.loadBaseline(nil)
 	}
 	m.ReloadCustom()
-	m.refreshOnce.Do(func() {
-		go m.refreshLoop(cachePath)
-	})
+	tasks.Go(func(ctx context.Context) { m.refreshLoop(ctx, cachePath) })
+}
+
+func (m *smartDNSMatcher) Stop() {
+	m.mu.Lock()
+	tasks := m.tasks
+	m.tasks = nil
+	m.homeDir = ""
+	m.mu.Unlock()
+	tasks.Stop()
 }
 
 func (m *smartDNSMatcher) ReloadCustom() (customProxyCount, customDirectCount, baselineCount int) {
@@ -130,28 +147,47 @@ func (m *smartDNSMatcher) ReloadCustom() (customProxyCount, customDirectCount, b
 	return
 }
 
-func (m *smartDNSMatcher) refreshLoop(cachePath string) {
+func (m *smartDNSMatcher) refreshLoop(ctx context.Context, cachePath string) {
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
 	for {
 		if st, err := os.Stat(cachePath); err != nil || time.Since(st.ModTime()) > 12*time.Hour {
-			_, _ = m.fetchAndSave(cachePath)
+			_, _ = m.fetchAndSave(ctx, cachePath)
 		}
-		time.Sleep(6 * time.Hour)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
 func (m *smartDNSMatcher) RefreshBaselineNow() (int, error) {
 	m.mu.RLock()
-	home := m.homeDir
+	home, tasks := m.homeDir, m.tasks
 	m.mu.RUnlock()
-	if home == "" {
+	var n int
+	var err error
+	if !tasks.Do(func(ctx context.Context) {
+		n, err = m.fetchAndSave(ctx, filepath.Join(home, "var", "proxy", "proxy-domains.txt"))
+	}) {
 		return 0, fmt.Errorf("agent not started")
 	}
-	return m.fetchAndSave(filepath.Join(home, "var", "proxy", "proxy-domains.txt"))
+	return n, err
 }
 
-func (m *smartDNSMatcher) fetchAndSave(cachePath string) (int, error) {
+func (m *smartDNSMatcher) fetchAndSave(ctx context.Context, cachePath string) (int, error) {
+	m.fetchMu.Lock()
+	defer m.fetchMu.Unlock()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	client := &http.Client{Timeout: 12 * time.Second}
-	resp, err := client.Get(proxyDomainsURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyDomainsURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -168,7 +204,10 @@ func (m *smartDNSMatcher) fetchAndSave(cachePath string) (int, error) {
 		return 0, fmt.Errorf("proxy-domains.txt too short (%d lines)", len(lines))
 	}
 	_ = os.MkdirAll(filepath.Dir(cachePath), 0o700)
-	if err := os.WriteFile(cachePath, body, 0o644); err != nil {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err := bundle.WriteAtomic(cachePath, body, 0o600); err != nil {
 		return 0, err
 	}
 	m.loadBaseline(lines)
