@@ -96,3 +96,11 @@ iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN �
 - 隔离测试见 agent_bridge/localapi_reconcile_test.go。首轮真机观察到同一 App PID 6381 在扩展退出后恢复监听。交接阶段仍有 6 次连接拒绝，未实现零间隙。证据 /private/tmp/p65iosdiag.yarr7M/after-auto-stop.log。
 - 第二轮真机 /private/tmp/p65iosdiag2.XqRj1s/after-return-60s.log，04:26:09 至 04:27:10 UTC。扩展 PID 6395 持有 8096，61 秒 610/610 次 TCP 成功，socket/connect errno 均 0。WS、心跳持续，beat 推进，rev=1。HTTP 状态每 5 秒异步刷新，采样值均为 200，未单独计数。停止并重启 App 后 PID 6408 重获监听。已清理探针并恢复原签名 0.1.0(1)，无扩展残留。
 - 仅同一租户内已授权身份可参与业务切换。当前未找到第二个可安全切换的身份或节点。禁止跨租户连接，排除该测试。
+
+### P6.5 补验：保留 8096 监听队列
+
+前台 App 和扩展经 App Group 内私有 Unix socket 传递同一 TCP listener 的文件描述符。接收方校验 loopback 地址与端口、确认接收，原端停止接受并限时排空已有 HTTP 请求，再允许对端启动服务。App 退后台仍释放监听。对端挂起、握手超时或 IPC 不可用时走锁与重新绑定路径，可能有间断。已建立的连接不会迁移。
+
+- 主机 race 双向两轮 22/22，拒绝错误地址后原端仍可服务。见 /private/tmp/p65handoff-host.d1n2Pj/go-test.log。
+- iPhone 前台同一 App PID 6489，连续 4 轮启停、4 个扩展 PID、8 次归属变化。App 1000 次、扩展 718 次 TCP 连接全部成功，独立 HTTP 状态请求 App 23、扩展 16 全部返回 200 且命中 mynetd。App 中位间隔 114.2 ms（约 8.8 Hz），扩展约 100 ms。交接边界样本相距 61–123 ms，不能当作真实中断时间或证明绝对无缝。探针未收集到协议阶段日志，不能逐轮证明是否走回退。
+- 证据 /private/tmp/p65handoff-device.V8DFY1/snapshot-final.log、cleanup-check.log、restored-version.log、post-restore-processes.log。已清理探针并恢复 0.1.0 原签名包，无扩展残留。

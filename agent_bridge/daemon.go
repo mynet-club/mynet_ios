@@ -38,6 +38,8 @@ type mobileAgent struct {
 	started        bool
 	homeDir        string
 	api            *localapi.Server
+	handoffEnabled bool
+	yieldBy        time.Time
 	apiMu          sync.Mutex
 	background     bool
 	localAPIListen string // empty uses the production loopback address
@@ -265,6 +267,9 @@ func (a *mobileAgent) startLocked(homeDir, defaultGateway, deviceName string) er
 	globalSmartDNS.InitFromHome(homeDir)
 	a.tasks = embedded.NewTasks()
 	a.started = true
+	if !isAppExtensionProcess() {
+		a.handoffEnabled = a.openHandoff()
+	}
 	a.tasks.Go(a.watchLocalAPI)
 	return nil
 }
@@ -358,11 +363,23 @@ func (a *mobileAgent) reconcileLocalAPI() {
 	a.mu.Lock()
 	want := a.started && !a.background
 	home := a.homeDir
+	enabled := a.handoffEnabled
 	a.mu.Unlock()
 	if want && !isAppExtensionProcess() {
 		passive, err := tunnelOwnsControl(home)
+		// Let the extension request the existing accept queue before falling
+		// back to close/rebind. Never delay a background or Stop notification.
+		if err == nil && passive && enabled && a.api != nil {
+			if a.yieldBy.IsZero() {
+				a.yieldBy = time.Now().Add(handoffTimeout)
+			}
+			if time.Now().Before(a.yieldBy) {
+				return
+			}
+		}
 		want = err == nil && !passive
 	}
+	a.yieldBy = time.Time{}
 	if !want {
 		if a.api != nil {
 			_ = a.api.Close()
@@ -371,6 +388,15 @@ func (a *mobileAgent) reconcileLocalAPI() {
 		return
 	}
 	if a.api == nil {
+		if isAppExtensionProcess() {
+			if c, err := dialHandoff(home, 'T'); err == nil {
+				a.adoptListener(c)
+				_ = c.Close()
+				if a.api != nil {
+					return
+				}
+			}
+		}
 		next := a.newLocalAPIServer()
 		if err := next.Start(); err == nil {
 			a.api = next
@@ -423,8 +449,18 @@ func (a *mobileAgent) Stop() {
 	a.tasks = nil
 	a.mu.Unlock()
 	tasks.Stop()
-	a.reconcileLocalAPI()
 	a.control.Stop()
+	if isAppExtensionProcess() {
+		a.apiMu.Lock()
+		if a.api != nil {
+			if c, err := dialHandoff(a.homeDir, 'B'); err == nil {
+				_ = sendListener(c, a.api, func() { a.api = nil; a.dropControl() })
+				_ = c.Close()
+			}
+		}
+		a.apiMu.Unlock()
+	}
+	a.reconcileLocalAPI()
 	a.dropControl()
 	globalSmartDNS.Stop()
 }
