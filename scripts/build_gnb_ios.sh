@@ -3,7 +3,12 @@ set -euo pipefail
 
 MODE="${1:-iphoneos}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-GNB_DIR="${ROOT_DIR}/third_party/opengnb"
+# Explicit shared checkout for Dev. Standalone builds retain the bundled baseline.
+GNB_DIR="${MYNET_GNB_ROOT-${ROOT_DIR}/third_party/opengnb}"
+if [[ -n "${MYNET_GNB_ROOT+x}" && ( -z "$GNB_DIR" || ! -s "$GNB_DIR/mynet/extensions.list" ) ]]; then
+  echo "MYNET_GNB_ROOT must point to a GNB checkout with mynet/extensions.list" >&2
+  exit 1
+fi
 NATIVE_DIR="${ROOT_DIR}/native"
 
 CROSS_MODE=0
@@ -122,7 +127,6 @@ SOURCES=(
   # GNB core (excluding cli/gnb.c, gnb_daemon.c, gnb_drv_darwin.c, unix_platform.c fork)
   "${GNB_DIR}/src/gnb_argv.c"
   "${GNB_DIR}/src/gnb_core.c"
-  "${GNB_DIR}/src/gnb_proxy.c"
   "${GNB_DIR}/src/gnb_worker.c"
   "${GNB_DIR}/src/gnb_ctl_block.c"
   "${GNB_DIR}/src/gnb_address.c"
@@ -169,6 +173,18 @@ SOURCES=(
   "${NATIVE_DIR}/gnb_ios_bridge.c"
 )
 
+CORE_FLAGS=("${CFLAGS_UPSTREAM[@]}")
+if [[ -n "${MYNET_GNB_ROOT+x}" ]]; then
+  CFLAGS_COMMON+=(-I"$GNB_DIR/mynet/integration" -I"$GNB_DIR/mynet/proxy" -I"$GNB_DIR/mynet/utc")
+  while IFS= read -r file || [[ -n "$file" ]]; do
+    [[ -n "$file" ]] && SOURCES+=("$GNB_DIR/$file")
+  done < "$GNB_DIR/mynet/extensions.list"
+  # Only the core selects the Apple driver. Leave the desktop build untouched.
+  CORE_FLAGS+=(-Dgnb_tun_drv_darwin=gnb_tun_drv_ios)
+else
+  SOURCES+=("$GNB_DIR/src/gnb_proxy.c")
+fi
+
 OBJS=()
 if [ "${CROSS_MODE}" = "1" ]; then MODE_TAG="${MODE} cross"; else MODE_TAG="${MODE}"; fi
 echo "==> Building libgnb_ios.a (${MODE_TAG}, CC=${CC}, AR=${AR})..."
@@ -178,6 +194,7 @@ for src in "${SOURCES[@]}"; do
   obj="${OBJ_DIR}/${parent}_${base}.o"
   case "${src}" in
     "${NATIVE_DIR}"/*) EXTRA_CFLAGS=("${CFLAGS_NATIVE[@]}") ;;
+    */gnb_core.c) EXTRA_CFLAGS=("${CORE_FLAGS[@]}") ;;
     */gnb_index_worker.c|*/gnb_secure_index_worker.c)
       # The extension cannot drain an entire paced discovery batch at stop.
       EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=gnb_ios_index_send)

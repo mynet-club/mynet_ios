@@ -5,7 +5,7 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 ## 架构概览
 
 - **主 App（`club.mynet.gnb`）**：SwiftUI 界面（连接 / 节点 / 设置），通过内嵌 `libmynet_agent.a` 启动进程内 Go agent 与本机 localapi（`http://127.0.0.1:8096`），读取 App Group 中扩展写入的隧道状态与对端列表；负责登录、设备认领、网关切换、代理出口策略、DNS / 域名规则、配置同步等控制面操作。
-- **PacketTunnel 扩展（`club.mynet.gnb.tunnel`）**：`startTunnel` 启动内嵌 Go agent（复用扩展进程内 agent）并加载 `libgnb_ios.a`（OpenGNB v1.6.9 iOS 驱动 + `gnb_proxy`），按 `ios_vpn.conf` / `android_vpn.conf` 的 `mode`（`rule` / `bypass_lan` / `global`）构建 `NEIPv4Settings` 路由、排除段与 DNS 设置，运行期间每 2 秒写一次 `run/status.json`、`run/peers.json`，并上报流量/在线数给 agent；支持 app 消息 IPC（`STATUS` / `PEERS` / `REBIND` / `DNS_RELOAD` / `DNS_REFRESH`）。
+- **PacketTunnel 扩展（`club.mynet.gnb.tunnel`）**：`startTunnel` 启动内嵌 Go agent（复用扩展进程内 agent）并加载 `libgnb_ios.a`（iOS 驱动及所选 GNB 基线），按 `ios_vpn.conf` / `android_vpn.conf` 的 `mode`（`rule` / `bypass_lan` / `global`）构建 `NEIPv4Settings` 路由、排除段与 DNS 设置，运行期间每 2 秒写一次 `run/status.json`、`run/peers.json`，并上报流量/在线数给 agent；支持 app 消息 IPC（`STATUS` / `PEERS` / `REBIND` / `DNS_RELOAD` / `DNS_REFRESH`）。
 - **合规 TUN 桥接**：采用 `NEPacketTunnelFlow`（`readPackets` / `writePackets`）+ `socketpair(AF_UNIX, SOCK_DGRAM)` 桥接给 `gnb_drv_ios.c`，100% 公开 API，无 4 字节 Darwin `utun` PI 头。
 - **智能 DNS**：虚拟 IP `198.18.0.53` 拦截 DNS，国内域名直连 223.5.5.5 / 119.29.29.29，海外/代理域名走出口 DNS（默认 1.1.1.1, 8.8.8.8）；支持自定义强制出口/直连域名热生效、云端基线刷新；内嵌 `chinaip.txt` / `interip.txt` 供 `bypass_lan` 排除，24 小时自动刷新。
 - **50 MB Jetsam 内存裁剪**：硬编码锁定 `--index-service-worker=off`、`--pf-worker=0`、`--memory=tiny`、`--node-worker-queue=255`、`--index-worker-queue=255`。压缩沿用节点配置，默认 `zip auto` 和 `zip-level -1`，级别 0 回退到 -1。级别 0 会同时关闭入站解压，导致对端压缩的 DNS 响应和数据包无法交付。
@@ -19,6 +19,19 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 - 真机安装需要付费 Apple Developer 账号（`NetworkExtension` + `App Groups` entitlement），项目默认使用团队 `GZ4LT9W9H9`；模拟器可完成 UI / agent / 配置逻辑验证，但无法验证真实网络隧道。
 
 ## 构建
+
+### 选择 GNB 源码
+
+构建 1.7.0 Dev 时，在本仓库根目录显式指定已验证的 GNB 工作树。正式构建脚本读取该工作树的 `mynet/extensions.list`，编入 Proxy 和 UTC。仅编译 `gnb_core.c` 时将 Apple 驱动引用映射到宿主的 `gnb_tun_drv_ios`。无需复制源码或修改上游。
+
+```bash
+export MYNET_GNB_ROOT="$(cd ../mynet_gnb_frame && pwd)"
+git -C "$MYNET_GNB_ROOT" rev-parse --short HEAD
+make build-lib-ios build-lib-ios-sim
+make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
+```
+
+未设置 `MYNET_GNB_ROOT` 时，独立构建及现有 CI 继续使用仓内 `third_party/opengnb`。显式设置为空或缺少扩展清单时构建失败。两种基线共用相同的产物目录，切换后须重新构建对应的库，再编译 App 和 PacketTunnel。
 
 ### 依赖产物
 
