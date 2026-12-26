@@ -1,4 +1,5 @@
 import XCTest
+import Network
 final class Roam: XCTestCase {
     func testConnect() {
         continueAfterFailure = false
@@ -14,15 +15,52 @@ final class Roam: XCTestCase {
         XCTAssertTrue(stop.waitForExistence(timeout: 18))
     }
     func testCycle() throws {
+        let cellular = monitorCellular()
+        defer { cellular.cancel() }
         try wifi(true)
         testConnect()
         print("READY_START", Date().timeIntervalSince1970)
-        sleep(40)
+        sleep(85)
         try wifi(false)
         print("CELLULAR_START", Date().timeIntervalSince1970)
-        sleep(90)
+        sleep(12)
+        checkHealth()
+        sleep(118)
         try wifi(true)
         print("WIFI_RETURN", Date().timeIntervalSince1970)
+    }
+    private func monitorCellular() -> NWPathMonitor {
+        let cellular = NWPathMonitor(requiredInterfaceType: .cellular)
+        cellular.pathUpdateHandler = { path in
+            print("CELL_PATH", Date().timeIntervalSince1970, path.status, path.unsatisfiedReason, "IPv4", path.supportsIPv4, "IPv6", path.supportsIPv6)
+        }
+        cellular.start(queue: DispatchQueue(label: "roam.path"))
+        return cellular
+    }
+    private func checkHealth() {
+        let done = expectation(description: "API health result")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = URLRequest(url: URL(string: "https://api.mynet.club/up")!,
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        session.dataTask(with: request) { _, response, error in
+            defer { done.fulfill() }
+            print("API_HEALTH", Date().timeIntervalSince1970,
+                  (response as? HTTPURLResponse)?.statusCode ?? 0, (error as NSError?)?.code ?? 0)
+        }.resume()
+        _ = XCTWaiter.wait(for: [done], timeout: 16)
+    }
+    func testUnderlay() throws {
+        let cellular = monitorCellular()
+        defer { cellular.cancel() }
+        try wifi(true)
+        try wifi(false)
+        sleep(10)
+        checkHealth()
+        try wifi(true)
+        sleep(6)
+        checkHealth()
+        testConnect()
     }
     func testWifiOn() throws { try wifi(true) }
     func testWifiOff() throws { try wifi(false) }

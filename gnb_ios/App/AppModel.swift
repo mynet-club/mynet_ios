@@ -242,7 +242,10 @@ final class AppModel: ObservableObject {
             let url = cache.appendingPathComponent("probe-diagnostics.json")
             if running && probeEnabled {
                 let summary: [String: Any] = ["sample": now, "policy": probeSummary, "indexHint": probeIndexHint,
-                    "rx": totalRx, "tx": totalTx, "measured": peers.filter { $0.direct }.count]
+                    "rx": totalRx, "tx": totalTx, "measured": peers.filter { $0.direct }.count,
+                    "heartbeat": snap.heartbeatOk, "ws": snap.wsConnected,
+                    "lastBeat": snap.lastHeartbeatAt,
+                    "timeout": snap.lastError.contains("timeout") || snap.lastError.contains("deadline exceeded")]
                 if let data = try? JSONSerialization.data(withJSONObject: summary) {
                     try? data.write(to: url, options: .atomic)
                 }
