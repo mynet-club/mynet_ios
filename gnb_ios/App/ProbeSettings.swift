@@ -53,12 +53,12 @@ struct ProbeSettings {
         // Never present a previous empty snapshot as an active grant.
         if pairs == 0 {
             guard expiry <= now + 45 else { return "策略期限异常" }
-            if expiry > now { return "网关已响应，暂无配对任务" }
-            return expiry >= now - 45 ? "上次无配对任务，等待心跳刷新" : "空策略已过期，请检查心跳"
+            if expiry > now { return "网关已响应，暂无探测任务" }
+            return expiry >= now - 45 ? "暂无探测任务，等待心跳刷新" : "网关状态未刷新，请检查心跳"
         }
         guard expiry > now else { return "策略已过期" }
         guard expiry <= now + 45 else { return "策略期限异常" }
-        return "策略 \(fields[0]) · \(pairs) 对 · 剩余 \(expiry - now) 秒"
+        return "探测任务 · \(pairs) 对 · 剩余 \(expiry - now) 秒"
     }
 
     func setEnabled(_ value: Bool) throws {
