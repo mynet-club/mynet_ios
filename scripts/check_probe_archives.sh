@@ -11,5 +11,6 @@ require_marker() {
 }
 require_marker libmynet_agent.a X-MyNet-Probe-Policy
 require_marker libmynet_agent.a probe.need
+require_marker libmynet_agent.a _MynetAgentNetworkRebound
 require_marker libgnb_ios.a probe.enabled
 require_marker libgnb_ios.a _gnb_ext_probe_ticket

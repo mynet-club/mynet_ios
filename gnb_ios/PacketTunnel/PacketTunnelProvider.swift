@@ -433,7 +433,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             .map { "\($0.type):\($0.name)" }
             .sorted()
-        return "\(ifaces.joined(separator: ","))|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)"
+        // Available interfaces may stay identical when the active bearer changes.
+        let active = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet]
+            .filter { path.usesInterfaceType($0) }
+            .map { String(describing: $0) }.joined(separator: ",")
+        return "\(ifaces.joined(separator: ","))|active=\(active)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)"
     }
 
     private func startPathMonitor() {
@@ -515,6 +519,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.reasserting = false
                 self.isRebinding = false
+                if error == nil && rc == 0 {
+                    MynetAgentNetworkRebound(self.agentGeneration)
+                }
                 self.logger.info("rebind completed: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
                 self.appendTunnelLog("rebind done: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
                 if self.pendingRebind {

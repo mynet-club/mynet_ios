@@ -18,6 +18,7 @@ char* MynetAgentClaimProbe(char* rawInputC);
 char* MynetAgentClaimToken(char* rawInputC);
 char* MynetAgentClaimTokenForce(char* rawInputC);
 char* MynetAgentSyncBundle(int forceC);
+void MynetAgentNetworkRebound(long long generation);
 void MynetAgentUpdateVpnStatsV2(long long generation, int runningC, char* localIPC, int peersOnlineC, int peersTotalC, long long rxBytesC, long long txBytesC);
 char* MynetAgentGetState(void);
 int MynetDnsShouldProxy(char* qname);
