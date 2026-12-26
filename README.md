@@ -119,3 +119,14 @@ iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN �
 - 主机 race 双向两轮 22/22，拒绝错误地址后原端仍可服务。见 /private/tmp/p65handoff-host.d1n2Pj/go-test.log。
 - iPhone 前台同一 App PID 6489，连续 4 轮启停、4 个扩展 PID、8 次归属变化。App 1000 次、扩展 718 次 TCP 连接全部成功，独立 HTTP 状态请求 App 23、扩展 16 全部返回 200 且命中 mynetd。App 中位间隔 114.2 ms（约 8.8 Hz），扩展约 100 ms。交接边界样本相距 61–123 ms，不能当作真实中断时间或证明绝对无缝。探针未收集到协议阶段日志，不能逐轮证明是否走回退。
 - 证据 /private/tmp/p65handoff-device.V8DFY1/snapshot-final.log、cleanup-check.log、restored-version.log、post-restore-processes.log。已清理探针并恢复 0.1.0 原签名包，无扩展残留。
+
+### Probe 智能组网
+
+登录并选择在线节点后，断开隧道，在连接页的网络策略中启用 Probe。设置仅影响当前节点，下次连接生效。Agent 的签名心跳与 PacketTunnel 共用该节点的 conf/online/<节点号> 目录。重新启用时清理旧租约和观测请求，拒绝向备用配置目录写入。无有效授权时暂停受管探测。自动任务还要求安全索引、双方能力和网关授权。开关只表示已配置，不能据此判定已直连。
+
+独立验证设置逻辑可用以下命令。
+
+```bash
+tmp=$(mktemp -d)
+swiftc gnb_ios/App/ProbeSettings.swift tests/probe_settings.swift -o "$tmp/probe-settings" && "$tmp/probe-settings"
+```

@@ -90,6 +90,7 @@ final class AppModel: ObservableObject {
     @Published var observedIp: String = ""
     @Published var bundleRevision: Int = 0
     @Published var lastError: String = ""
+    @Published private(set) var probeEnabled = false
     @Published var hasConf: Bool = false
 
     // Tunnel runtime
@@ -227,6 +228,7 @@ final class AppModel: ObservableObject {
     private func refreshFromAgent() async {
         let snap = await Task.detached { AgentBridge.getState() }.value
         agentState = snap
+        probeEnabled = probeSettings(snap)?.enabled ?? false
         loggedIn = snap.loggedIn
         if !snap.email.isEmpty { email = snap.email }
         nodeId = snap.nodeId
@@ -258,6 +260,31 @@ final class AppModel: ObservableObject {
         if configuredDns != customDns {
             customDns = configuredDns
             UserDefaults.standard.set(configuredDns, forKey: "custom_dns")
+        }
+    }
+
+    private func probeSettings(_ state: AgentStateSnapshot) -> ProbeSettings? {
+        guard state.started, state.loggedIn else { return nil }
+        return ProbeSettings(home: AppGroupPaths.homeURL, node: state.nodeId, conf: state.confDir)
+    }
+
+    func setProbeEnabled(_ enabled: Bool) {
+        guard !running, !reconnecting, tunnel.vpnStatus == .disconnected else {
+            showToast("请先断开隧道再调整智能组网")
+            return
+        }
+        let current = AgentBridge.getState()
+        guard current.generation == agentState.generation, current.nodeId == nodeId,
+              current.tenantId == agentState.tenantId, let settings = probeSettings(current) else {
+            showToast("请先登录并确认当前节点配置")
+            return
+        }
+        do {
+            try settings.setEnabled(enabled)
+            probeEnabled = settings.enabled
+            showToast(enabled ? "下次连接时启用，未获授权时暂停探测" : "下次连接时使用默认探测")
+        } catch {
+            showToast("智能组网设置保存失败")
         }
     }
 

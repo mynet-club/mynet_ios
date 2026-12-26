@@ -283,6 +283,16 @@ struct ConnectTab: View {
                 model.sheet = .proxyExit
             }
             DividerLine()
+            Toggle("Probe 智能组网", isOn: Binding(
+                get: { model.probeEnabled }, set: { model.setProbeEnabled($0) }
+            ))
+            .font(.system(size: 13))
+            .padding(.vertical, 8)
+            Text(model.probeEnabled ? "仅按网关授权探测，策略失效时暂停。断开后可更改。" : "默认探测。启用后由网关按需授权，下次连接生效。")
+                .font(.caption)
+                .foregroundColor(Palette.textMuted)
+                .padding(.bottom, 10)
+            DividerLine()
             PolicyRow(label: "智能 DNS", value: model.cleanDnsStatusText()) {
                 model.sheet = .cleanDns
             }
