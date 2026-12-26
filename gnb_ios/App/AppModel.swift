@@ -90,6 +90,7 @@ final class AppModel: ObservableObject {
     @Published var observedIp: String = ""
     @Published var bundleRevision: Int = 0
     @Published var lastError: String = ""
+    @Published private(set) var probeIndexHint = ""
     @Published private(set) var probeSummary = ""
     @Published private(set) var probeEnabled = false
     @Published var hasConf: Bool = false
@@ -231,6 +232,8 @@ final class AppModel: ObservableObject {
         agentState = snap
         let settings = probeSettings(snap)
         probeEnabled = settings?.enabled ?? false
+        let hint = settings?.automaticProbeHint ?? ""
+        if hint != probeIndexHint { probeIndexHint = hint }
         let now = Int64(Date().timeIntervalSince1970)
         probeSummary = running ? (settings?.policySummary(now: now) ?? "") : ""
         #if DEBUG
@@ -238,7 +241,7 @@ final class AppModel: ObservableObject {
         if let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let url = cache.appendingPathComponent("probe-diagnostics.json")
             if running && probeEnabled {
-                let summary: [String: Any] = ["sample": now, "policy": probeSummary,
+                let summary: [String: Any] = ["sample": now, "policy": probeSummary, "indexHint": probeIndexHint,
                     "rx": totalRx, "tx": totalTx, "measured": peers.filter { $0.direct }.count]
                 if let data = try? JSONSerialization.data(withJSONObject: summary) {
                     try? data.write(to: url, options: .atomic)

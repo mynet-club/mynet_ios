@@ -288,6 +288,9 @@ struct ConnectTab: View {
             ))
             .font(.system(size: 13))
             .padding(.vertical, 8)
+            if !model.probeIndexHint.isEmpty {
+                Text(model.probeIndexHint).font(.caption).foregroundColor(.orange)
+            }
             if model.probeEnabled && !model.probeSummary.isEmpty {
                 Text(model.probeSummary).font(.caption).foregroundColor(Palette.textSecondary)
             }

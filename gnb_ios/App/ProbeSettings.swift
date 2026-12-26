@@ -18,6 +18,25 @@ struct ProbeSettings {
     private var marker: URL { directory.appendingPathComponent("probe.enabled") }
     var enabled: Bool { FileManager.default.fileExists(atPath: marker.path) }
 
+    // The managed renderer emits safe-index on/off. Absence defaults to off.
+    // This is a configuration hint only. Manual v1 grants still work without it.
+    var automaticProbeHint: String {
+        guard let file = try? FileHandle(forReadingFrom: directory.appendingPathComponent("node.conf"))
+        else { return "无法读取安全索引配置" }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 65537), data.count <= 65536,
+              let config = String(data: data, encoding: .utf8)
+        else { return "无法读取安全索引配置" }
+        var safe = false
+        for line in config.split(whereSeparator: { $0.isNewline }) where line.hasPrefix("safe-index ") {
+            let fields = line.split(whereSeparator: { $0.isWhitespace })
+            guard fields.count >= 2, fields[1] == "on" || fields[1] == "off"
+            else { return "无法识别安全索引配置" }
+            safe = fields[1] == "on"
+        }
+        return safe ? "" : "当前配置未启用安全索引，无法自动配对"
+    }
+
     // Display only the local header. The native core validates the complete grant.
     func policySummary(now: Int64) -> String {
         guard enabled else { return "默认探测" }

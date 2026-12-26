@@ -14,6 +14,19 @@ struct ProbeSettingsTest {
         precondition(ProbeSettings(home: home, node: "42", conf: home.path) == nil)
         let settings = ProbeSettings(home: home, node: "42", conf: dir.path)!
         precondition(!settings.enabled)
+        let conf = dir.appendingPathComponent("node.conf")
+        let disabled = "当前配置未启用安全索引，无法自动配对"
+        precondition(settings.automaticProbeHint == disabled)
+        for (content, hint) in [("# safe-index on\nsafe-index off\n", disabled),
+                                ("safe-index off\nsafe-index on\r\n", ""),
+                                ("safe-index on\nsafe-index off", disabled),
+                                ("safe-index invalid", "无法识别安全索引配置"),
+                                (String(repeating: "x", count: 65537), "无法读取安全索引配置")] {
+            try Data(content.utf8).write(to: conf)
+            precondition(settings.automaticProbeHint == hint)
+        }
+        try put("node.conf")
+        print("PASS automatic pairing prerequisites independent of v1 policy")
         for name in ["probe.policy", "probe.need", "probe.need.udp", "probe.need.read"] { try put(name) }
         try settings.setEnabled(true)
         precondition(settings.enabled)
