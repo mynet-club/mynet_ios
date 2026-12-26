@@ -1,12 +1,11 @@
 /*
- * C bridge for OpenGNB 1.6.9 running inside iOS NEPacketTunnelProvider.
+ * C bridge for shared OpenGNB running inside iOS NEPacketTunnelProvider.
  *
  * Key design choices for iOS:
  *  - Hardcodes Jetsam-safe flags (index-service-worker=off, pf-worker=0,
  *    memory=tiny, worker queues=255, zip-level=-1) to stay well under 50 MB.
  *  - Installs SIGALRM handler without SA_RESTART and ignores SIGPIPE.
- *  - Implements dup2()-based UDP socket rebinding on Wi-Fi <-> 5G transitions
- *    so gnb_primary_worker's select() fd_set stays valid with zero restart.
+ *  - Restarts the core for Wi-Fi / cellular transitions, keeping the TUN socketpair.
  */
 
 #include <errno.h>
@@ -27,6 +26,8 @@
 #include "gnb.h"
 #include "gnb_core.h"
 #include "gnb_node.h"
+#include "gnb_ios_packets.h"
+extern const gnb_ios_packet_ops mynet_ios_dns_ops;
 #include "gnb_conf_file.h"
 #include "gnb_log.h"
 #include "gnb_address.h"
@@ -149,6 +150,14 @@ void gnb_ios_index_send(gnb_core_t *core, gnb_address_t *address,
     gnb_send_to_address_through_all_sockets(core, address, payload, interval_usec);
 }
 
+// Preserve the peer ID so managed discovery still enforces its per-peer budget.
+void gnb_ios_detect_send(gnb_core_t *core, uint64_t peer, gnb_address_t *address,
+                         gnb_payload16_t *payload, uint32_t interval_usec) {
+    if (core->ctl_block->core_zone->gnb_core_flag == GNB_CORE_FLAG_START) {
+        gnb_send_detect_probe(core, peer, address, payload, interval_usec);
+    }
+}
+
 static void *ios_primary_loop(void *arg) {
     gnb_core_t *core = (gnb_core_t *)arg;
     while (g_running && NULL != core &&
@@ -192,6 +201,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
     mkdir(log_dir, 0700);
 
     install_signals();
+    gnb_ios_install_packet_ops(&mynet_ios_dns_ops);
     gnb_ios_set_tun_fd(tun_fd);
 
     /* Reset Darwin BSD getopt_long global state across repeated start/stop */

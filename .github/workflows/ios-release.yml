@@ -60,6 +60,24 @@ jobs:
         with:
           path: src/mynet_ios
 
+      - name: Read pinned GNB revision
+        id: gnb
+        working-directory: src/mynet_ios
+        shell: bash
+        run: |
+          revision=$(cat gnb.revision)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared GNB
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_gnb
+          ref: ${{ steps.gnb.outputs.revision }}
+          path: src/mynet_gnb
+          token: ${{ secrets.MYNET_GNB_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Checkout mynet_agent
         uses: actions/checkout@v4
         with:

@@ -22,16 +22,16 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 
 ### 选择 GNB 源码
 
-构建 1.7.0 Dev 时，在本仓库根目录显式指定已验证的 GNB 工作树。正式构建脚本读取该工作树的 `mynet/extensions.list`，编入 Proxy 和 UTC。仅编译 `gnb_core.c` 时将 Apple 驱动引用映射到宿主的 `gnb_tun_drv_ios`。无需复制源码或修改上游。
+默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb` 或 `mynet_gnb_beta` 选择匹配的干净工作树。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
 
 ```bash
-export MYNET_GNB_ROOT="$(cd ../mynet_gnb_frame && pwd)"
-git -C "$MYNET_GNB_ROOT" rev-parse --short HEAD
 make build-lib-ios build-lib-ios-sim
+# 在开发期间可显式选择其他共享工作树
+export MYNET_GNB_ROOT="$(cd ../mynet_gnb_beta && pwd)"
 make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
 ```
 
-未设置 `MYNET_GNB_ROOT` 时，独立构建及现有 CI 继续使用仓内 `third_party/opengnb`。显式设置为空或缺少扩展清单时构建失败。两种基线共用相同的产物目录，切换后须重新构建对应的库，再编译 App 和 PacketTunnel。
+静态库读取共享的 `mynet/extensions.list`，编入 Probe、Proxy 和 UTC。仅对核心选择 iOS TUN 驱动，普通和安全索引在停止或重绑期间都停止新探测。链接 Probe 不自动启用受管探测。显式指定源码路径会覆盖版本锁，仅用于开发。切换源码后重建静态库及 PacketTunnel。历史目录 `third_party/opengnb` 不再参与默认构建。
 
 ### 依赖产物
 
@@ -40,6 +40,10 @@ make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
 3. 真机签名需要 Xcode 与付费 Apple Developer 账号。首次构建前用 `brew install xcodegen` 安装 XcodeGen，再执行 `make generate-xcodeproj` 生成工程。
 
 ### 常用命令
+
+模拟器默认使用宿主架构。交叉构建时，两个静态库脚本的 `SIM_ARCH` 和 xcodebuild 的 `MYNET_SIM_ARCH` 需一致。更新工程定义后重新生成 Xcode 工程。
+
+平台驱动只负责 TUN、套接字和生命周期。宿主在启动前通过 `gnb_ios_packet_ops` 注入智能 DNS，未注入时原样传递 IP 包。异步 DNS 回包核对隧道代次，避免重连后写入复用的描述符。
 
 ```bash
 # 模拟器产物 + 编译运行（本机 Xcode）
@@ -54,8 +58,6 @@ xcodebuild -project gnb_ios/gnb_ios.xcodeproj -scheme gnb_ios \
 # 真机 arm64 产物
 make build-lib-ios build-agent-ios
 
-# 导出对标上游 opengnb 基线的纯净 iOS 补丁
-make patch-upstream
 ```
 
 ### CI

@@ -10,7 +10,7 @@ extern "C" {
 
 /*
  * Starts OpenGNB inside NEPacketTunnelProvider using Jetsam-safe parameters
- * (index-service-worker=off, pf-worker=0, memory=tiny, queues=255, zip=0).
+ * (index-service-worker=off, pf-worker=0, memory=tiny, queues capped at 255, decompression retained).
  *
  * Returns 0 on success, negative error code on failure.
  */
@@ -29,11 +29,10 @@ void gnb_ios_stop(void);
 int gnb_ios_is_running(void);
 
 /*
- * Rebuilds UDPv4/UDPv6 sockets in-place (preserving fd numbers via dup2 so
- * primary_worker's select() fd_set remains valid without restarting workers)
- * after Wi-Fi <-> Cellular interface transitions or device wake.
+ * Restarts the core in process, retaining the Swift socketpair across
+ * Wi-Fi / cellular interface transitions or device wake.
  *
- * Returns 0 on success, negative on error.
+ * Returns 1 on successful rebind, negative on error.
  */
 int gnb_ios_rebind_sockets(void);
 

@@ -34,6 +34,24 @@ jobs:
         with:
           path: src/mynet_ios
 
+      - name: Read pinned GNB revision
+        id: gnb
+        working-directory: src/mynet_ios
+        shell: bash
+        run: |
+          revision=$(cat gnb.revision)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared GNB
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_gnb
+          ref: ${{ steps.gnb.outputs.revision }}
+          path: src/mynet_gnb
+          token: ${{ secrets.MYNET_GNB_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Checkout mynet_agent (agent_bridge dependency)
         uses: actions/checkout@v4
         with:
@@ -53,6 +71,9 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Verify shared core, iOS driver, DNS and index shutdown
+        run: make -C ../mynet_gnb/tests IOS_ROOT="$PWD" check-ios-host
 
       - name: Build libgnb_ios.a with genuine iPhoneOS SDK
         run: |

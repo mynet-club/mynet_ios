@@ -3,12 +3,29 @@ set -euo pipefail
 
 MODE="${1:-iphoneos}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-# Explicit shared checkout for Dev. Standalone builds retain the bundled baseline.
-GNB_DIR="${MYNET_GNB_ROOT-${ROOT_DIR}/third_party/opengnb}"
-if [[ -n "${MYNET_GNB_ROOT+x}" && ( -z "$GNB_DIR" || ! -s "$GNB_DIR/mynet/extensions.list" ) ]]; then
-  echo "MYNET_GNB_ROOT must point to a GNB checkout with mynet/extensions.list" >&2
+# Standalone CI and local builds consume the same shared source revision.
+if [[ -z "${MYNET_GNB_ROOT+x}" ]]; then
+  revision=$(cat "$ROOT_DIR/gnb.revision")
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
+  GNB_DIR=""
+  for tree in "$ROOT_DIR/../mynet_gnb" "$ROOT_DIR/../mynet_gnb_beta"; do
+    if [[ "$(git -C "$tree" rev-parse HEAD 2>/dev/null || true)" == "$revision" ]]; then
+      GNB_DIR="$tree"
+      break
+    fi
+  done
+  if [[ -z "$GNB_DIR" ]] || [[ -n "$(git -C "$GNB_DIR" status --porcelain --untracked-files=no)" ]]; then
+    echo "Need clean shared mynet_gnb at $revision. Use MYNET_GNB_ROOT for development." >&2
+    exit 1
+  fi
+else
+  GNB_DIR="$MYNET_GNB_ROOT"
+fi
+if [[ -z "$GNB_DIR" || ! -s "$GNB_DIR/mynet/extensions.list" || ! -f "$GNB_DIR/mynet/integration/gnb_probe_hooks.h" ]]; then
+  echo "Expected shared GNB 1.7 checkout with Probe hooks" >&2
   exit 1
 fi
+echo "GNB source: $GNB_DIR ($(git -C "$GNB_DIR" rev-parse HEAD 2>/dev/null || echo local))"
 NATIVE_DIR="${ROOT_DIR}/native"
 
 CROSS_MODE=0
@@ -79,7 +96,7 @@ CFLAGS_COMMON=(
 
 # Upstream opengnb keeps its historical warning set (unused vars/labels, etc.).
 # We do NOT patch upstream sources (patch-purity rule), so silence the noise
-# for third_party files only; native/ is compiled strictly below.
+# for shared GNB files only; native/ is compiled strictly below.
 CFLAGS_UPSTREAM=(
   -Wno-deprecated-non-prototype
   -Wno-unused-variable
@@ -170,20 +187,17 @@ SOURCES=(
 
   # iOS driver & bridge
   "${NATIVE_DIR}/gnb_drv_ios.c"
+  "${NATIVE_DIR}/mynet_ios_dns.c"
   "${NATIVE_DIR}/gnb_ios_bridge.c"
 )
 
 CORE_FLAGS=("${CFLAGS_UPSTREAM[@]}")
-if [[ -n "${MYNET_GNB_ROOT+x}" ]]; then
-  CFLAGS_COMMON+=(-I"$GNB_DIR/mynet/integration" -I"$GNB_DIR/mynet/proxy" -I"$GNB_DIR/mynet/utc")
-  while IFS= read -r file || [[ -n "$file" ]]; do
-    [[ -n "$file" ]] && SOURCES+=("$GNB_DIR/$file")
-  done < "$GNB_DIR/mynet/extensions.list"
-  # Only the core selects the Apple driver. Leave the desktop build untouched.
-  CORE_FLAGS+=(-Dgnb_tun_drv_darwin=gnb_tun_drv_ios)
-else
-  SOURCES+=("$GNB_DIR/src/gnb_proxy.c")
-fi
+CFLAGS_COMMON+=(-I"$GNB_DIR/mynet/integration" -I"$GNB_DIR/mynet/proxy" -I"$GNB_DIR/mynet/utc" -I"$GNB_DIR/mynet/probe")
+while IFS= read -r file || [[ -n "$file" ]]; do
+  [[ -n "$file" ]] && SOURCES+=("$GNB_DIR/$file")
+done < "$GNB_DIR/mynet/extensions.list"
+# Only the core selects the Apple driver. Leave the desktop build untouched.
+CORE_FLAGS+=(-Dgnb_tun_drv_darwin=gnb_tun_drv_ios)
 
 OBJS=()
 if [ "${CROSS_MODE}" = "1" ]; then MODE_TAG="${MODE} cross"; else MODE_TAG="${MODE}"; fi
@@ -197,7 +211,7 @@ for src in "${SOURCES[@]}"; do
     */gnb_core.c) EXTRA_CFLAGS=("${CORE_FLAGS[@]}") ;;
     */gnb_index_worker.c|*/gnb_secure_index_worker.c)
       # The extension cannot drain an entire paced discovery batch at stop.
-      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=gnb_ios_index_send)
+      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=gnb_ios_index_send -Dgnb_send_detect_probe=gnb_ios_detect_send)
       ;;
     *)                EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}") ;;
   esac
