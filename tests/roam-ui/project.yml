@@ -1,0 +1,20 @@
+name: Roam
+targets:
+  RoamUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Tests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: club.mynet.roamdebug
+        DEVELOPMENT_TEAM: GZ4LT9W9H9
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Roam:
+    build:
+      targets:
+        RoamUITests: [test]
+    test:
+      targets: [RoamUITests]
