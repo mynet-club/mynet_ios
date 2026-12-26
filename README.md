@@ -130,3 +130,5 @@ iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN �
 tmp=$(mktemp -d)
 swiftc gnb_ios/App/ProbeSettings.swift tests/probe_settings.swift -o "$tmp/probe-settings" && "$tmp/probe-settings"
 ```
+
+连接后，网络策略显示本地策略头中的版本、配对数和剩余时间。它只说明策略已到达，实际配对由 GNB 校验。直连统计要求相应 IP 协议族具备 PONG 标志、正的往返耗时和 75 秒内的更新时间。静态地址本身不计入。开发调试版在前台刷新时将当前时间、策略摘要、收发字节及实测连接数覆盖写入应用私有缓存 probe-diagnostics.json。断开或关闭功能后在刷新时移除，发行构建不写该文件。

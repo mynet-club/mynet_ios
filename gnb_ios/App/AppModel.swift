@@ -90,6 +90,7 @@ final class AppModel: ObservableObject {
     @Published var observedIp: String = ""
     @Published var bundleRevision: Int = 0
     @Published var lastError: String = ""
+    @Published private(set) var probeSummary = ""
     @Published private(set) var probeEnabled = false
     @Published var hasConf: Bool = false
 
@@ -228,7 +229,25 @@ final class AppModel: ObservableObject {
     private func refreshFromAgent() async {
         let snap = await Task.detached { AgentBridge.getState() }.value
         agentState = snap
-        probeEnabled = probeSettings(snap)?.enabled ?? false
+        let settings = probeSettings(snap)
+        probeEnabled = settings?.enabled ?? false
+        let now = Int64(Date().timeIntervalSince1970)
+        probeSummary = running ? (settings?.policySummary(now: now) ?? "") : ""
+        #if DEBUG
+        // Only aggregate counters for development builds. No peer or account identifiers.
+        if let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let url = cache.appendingPathComponent("probe-diagnostics.json")
+            if running && probeEnabled {
+                let summary: [String: Any] = ["sample": now, "policy": probeSummary,
+                    "rx": totalRx, "tx": totalTx, "measured": peers.filter { $0.direct }.count]
+                if let data = try? JSONSerialization.data(withJSONObject: summary) {
+                    try? data.write(to: url, options: .atomic)
+                }
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        #endif
         loggedIn = snap.loggedIn
         if !snap.email.isEmpty { email = snap.email }
         nodeId = snap.nodeId

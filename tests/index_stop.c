@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "gnb.h"
 #include "gnb_node.h"
+#include "gnb_ios_link.h"
 
 extern void gnb_ios_index_send(gnb_core_t *, gnb_address_t *, gnb_payload16_t *, uint32_t);
 
@@ -28,6 +29,21 @@ void gnb_send_detect_probe(gnb_core_t *core, uint64_t peer, gnb_address_t *dst,
 }
 
 int main(void) {
+    static gnb_node_t peer;
+    peer.udp_addr_status = GNB_NODE_STATUS_IPV4_STATIC;
+    peer.addr4_update_ts_sec = 100;
+    assert(gnb_ios_measured_family(&peer, 101) == 0);
+    peer.addr4_ping_latency_usec = 300;
+    assert(gnb_ios_measured_family(&peer, 99) == 0);
+    assert(gnb_ios_measured_family(&peer, 175) == 4);
+    assert(gnb_ios_measured_family(&peer, 176) == 0);
+    peer.udp_addr_status |= GNB_NODE_STATUS_IPV6_PONG;
+    peer.addr6_update_ts_sec = 170;
+    peer.addr6_ping_latency_usec = 900;
+    assert(gnb_ios_measured_family(&peer, 176) == 6);
+    peer.udp_addr_status = 0;
+    assert(gnb_ios_measured_family(&peer, 176) == 0);
+    puts("PASS measured link: static, clock, expiry, IPv6, missing PONG");
     static gnb_core_t core;
     static gnb_ctl_block_t block;
     static gnb_ctl_core_zone_t zone;

@@ -27,6 +27,7 @@
 #include "gnb_core.h"
 #include "gnb_node.h"
 #include "gnb_ios_packets.h"
+#include "gnb_ios_link.h"
 extern const gnb_ios_packet_ops mynet_ios_dns_ops;
 #include "gnb_conf_file.h"
 #include "gnb_log.h"
@@ -378,7 +379,7 @@ int gnb_ios_get_status_json(char *buf, size_t buf_size) {
             if (node->uuid64 == g_gnb_core->local_node->uuid64) {
                 continue;
             }
-            if ((GNB_NODE_STATUS_IPV4_PONG | GNB_NODE_STATUS_IPV6_PONG) & node->udp_addr_status) {
+            if (gnb_ios_measured_family(node, g_gnb_core->now_time_sec)) {
                 online++;
             }
             in_bytes  += node->in_bytes;
@@ -477,11 +478,9 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                 }
             }
         }
-        int direct = (GNB_NODE_STATUS_IPV4_PONG & n->udp_addr_status) ? 1 : 0;
-        long long latency_ms = (long long)(n->addr4_ping_latency_usec / 1000);
-        if (latency_ms < 0) {
-            latency_ms = 0;
-        }
+        int direct = gnb_ios_measured_family(n, g_gnb_core->now_time_sec);
+        int64_t latency = direct == 6 ? n->addr6_ping_latency_usec : n->addr4_ping_latency_usec;
+        long long latency_ms = direct ? (long long)(latency / 1000) : 0;
         off += (size_t)snprintf(buf + off, buf_size - off,
                  "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"direct\":%s,\"latency_ms\":%lld,"
                  "\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu}",
@@ -493,7 +492,7 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                  latency_ms,
                  (unsigned long long)n->in_bytes,
                  (unsigned long long)n->out_bytes,
-                 (unsigned long long)n->addr4_update_ts_sec);
+                 (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec));
         first = 0;
     }
     size_t tail = (size_t)snprintf(buf + off, buf_size - off, "]");

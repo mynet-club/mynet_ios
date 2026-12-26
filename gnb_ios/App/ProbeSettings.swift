@@ -18,6 +18,23 @@ struct ProbeSettings {
     private var marker: URL { directory.appendingPathComponent("probe.enabled") }
     var enabled: Bool { FileManager.default.fileExists(atPath: marker.path) }
 
+    // Display only the local header. The native core validates the complete grant.
+    func policySummary(now: Int64) -> String {
+        guard enabled else { return "默认探测" }
+        guard let file = try? FileHandle(forReadingFrom: directory.appendingPathComponent("probe.policy"))
+        else { return "等待网关策略" }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: 80), let end = bytes.firstIndex(of: 10),
+              let header = String(data: bytes[..<end], encoding: .utf8) else { return "策略头无效" }
+        let fields = header.split(separator: " ")
+        guard fields.count == 3, ["probe-v1", "probe-v2"].contains(String(fields[0])),
+              let expiry = Int64(fields[1]), let pairs = UInt16(fields[2]), pairs <= 1024
+        else { return "策略头无效" }
+        guard expiry > now else { return "策略已过期" }
+        guard expiry <= now + 45 else { return "策略期限异常" }
+        return "策略 \(fields[0]) · \(pairs) 对 · 剩余 \(expiry - now) 秒"
+    }
+
     func setEnabled(_ value: Bool) throws {
         guard enabled != value else { return }
         func removeFile(_ url: URL) throws {
