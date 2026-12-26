@@ -8,6 +8,8 @@ options:
 settings:
   base:
     # Both native archives are built for one simulator architecture per run.
+    MYNET_NATIVE_DIR: "$(PROJECT_DIR)/../dist/ios-arm64"
+    "MYNET_NATIVE_DIR[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../dist/ios-sim-$(MYNET_SIM_ARCH)"
     MYNET_SIM_ARCH: "$(NATIVE_ARCH_ACTUAL)"
     "ARCHS[sdk=iphonesimulator*]": "$(MYNET_SIM_ARCH)"
     SWIFT_VERSION: "5.9"
@@ -19,6 +21,15 @@ targets:
   gnb_ios:
     type: application
     platform: iOS
+    preBuildScripts:
+      - name: Verify native Probe archives
+        script: |
+          sh "$PROJECT_DIR/../scripts/check_probe_archives.sh" "$MYNET_NATIVE_DIR"
+        inputFiles:
+          - "$(PROJECT_DIR)/../scripts/check_probe_archives.sh"
+          - "$(MYNET_NATIVE_DIR)/libmynet_agent.a"
+          - "$(MYNET_NATIVE_DIR)/libgnb_ios.a"
+        basedOnDependencyAnalysis: false
     sources:
       - path: App
         excludes:
@@ -47,6 +58,15 @@ targets:
   PacketTunnel:
     type: app-extension
     platform: iOS
+    preBuildScripts:
+      - name: Verify native Probe archives
+        script: |
+          sh "$PROJECT_DIR/../scripts/check_probe_archives.sh" "$MYNET_NATIVE_DIR"
+        inputFiles:
+          - "$(PROJECT_DIR)/../scripts/check_probe_archives.sh"
+          - "$(MYNET_NATIVE_DIR)/libmynet_agent.a"
+          - "$(MYNET_NATIVE_DIR)/libgnb_ios.a"
+        basedOnDependencyAnalysis: false
     sources:
       - path: PacketTunnel
         excludes:
