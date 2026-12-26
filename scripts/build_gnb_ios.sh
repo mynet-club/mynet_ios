@@ -9,13 +9,15 @@ if [[ -z "${MYNET_GNB_ROOT+x}" ]]; then
   [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
   GNB_DIR=""
   for tree in "$ROOT_DIR/../mynet_gnb" "$ROOT_DIR/../mynet_gnb_beta"; do
-    if [[ "$(git -C "$tree" rev-parse HEAD 2>/dev/null || true)" == "$revision" ]]; then
-      GNB_DIR="$tree"
+    if git -C "$tree" cat-file -e "$revision^{commit}" 2>/dev/null; then
+      GNB_DIR=$(mktemp -d)
+      trap 'rm -rf "$GNB_DIR"' EXIT
+      git -C "$tree" archive "$revision" src mynet libs version | tar -xf - -C "$GNB_DIR"
       break
     fi
   done
-  if [[ -z "$GNB_DIR" ]] || [[ -n "$(git -C "$GNB_DIR" status --porcelain --untracked-files=no)" ]]; then
-    echo "Need clean shared mynet_gnb at $revision. Use MYNET_GNB_ROOT for development." >&2
+  if [[ -z "$GNB_DIR" ]]; then
+    echo "Need shared mynet_gnb commit $revision. Use MYNET_GNB_ROOT for development." >&2
     exit 1
   fi
 else
@@ -25,7 +27,7 @@ if [[ -z "$GNB_DIR" || ! -s "$GNB_DIR/mynet/extensions.list" || ! -f "$GNB_DIR/m
   echo "Expected shared GNB 1.7 checkout with Probe hooks" >&2
   exit 1
 fi
-echo "GNB source: $GNB_DIR ($(git -C "$GNB_DIR" rev-parse HEAD 2>/dev/null || echo local))"
+echo "GNB source: $GNB_DIR (${revision:-development})"
 NATIVE_DIR="${ROOT_DIR}/native"
 
 CROSS_MODE=0
