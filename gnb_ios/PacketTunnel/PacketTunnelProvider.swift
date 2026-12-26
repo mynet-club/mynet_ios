@@ -58,6 +58,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // this tunnel must never report against a replacement account.
             let generation = session.nodeId == String(spec.nodeId) ? session.generation : 0
             agentGeneration = generation
+            // Upgrade only the stock local toggle, never an administrator policy.
+            if generation != 0 && session.confDir == confDir.path {
+                let marker = confDir.appendingPathComponent("probe.enabled")
+                if (try? Data(contentsOf: marker)) == Data("probe-v1\n".utf8) {
+                    try Data("probe-v1+native\n".utf8).write(to: marker, options: .atomic)
+                }
+            }
             activeMode = spec.routeMode
             try? FileManager.default.removeItem(at: AppGroupPaths.peersJSONURL)
             GnbStatusStore.writeStatus(GnbStatusPayload(

@@ -77,6 +77,6 @@ struct ProbeSettings {
             let file = directory.appendingPathComponent(name)
             try removeFile(file)
         }
-        try Data("probe-v1\n".utf8).write(to: marker, options: .atomic)
+        try Data("probe-v1+native\n".utf8).write(to: marker, options: .atomic)
     }
 }
