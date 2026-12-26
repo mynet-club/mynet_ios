@@ -49,6 +49,13 @@ struct ProbeSettings {
         guard fields.count == 3, ["probe-v1", "probe-v2"].contains(String(fields[0])),
               let expiry = Int64(fields[1]), let pairs = UInt16(fields[2]), pairs <= 1024
         else { return "策略头无效" }
+        // Idle snapshots expire in 5 s, usually before the next heartbeat.
+        // Never present a previous empty snapshot as an active grant.
+        if pairs == 0 {
+            guard expiry <= now + 45 else { return "策略期限异常" }
+            if expiry > now { return "网关已响应，暂无配对任务" }
+            return expiry >= now - 45 ? "上次无配对任务，等待心跳刷新" : "空策略已过期，请检查心跳"
+        }
         guard expiry > now else { return "策略已过期" }
         guard expiry <= now + 45 else { return "策略期限异常" }
         return "策略 \(fields[0]) · \(pairs) 对 · 剩余 \(expiry - now) 秒"
