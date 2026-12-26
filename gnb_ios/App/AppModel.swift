@@ -713,7 +713,7 @@ final class AppModel: ObservableObject {
     func applyProxyExit(enable: Bool, nodeId: String?, vip: String?) {
         let targetId = enable ? (nodeId ?? "") : ""
         let targetVia = enable ? (vip ?? "") : ""
-        Task {
+        Task { [self] in
             _ = await ensureAgentStarted()
             let res = await LocalApiClient.setProxyPolicy(
                 enabled: enable && !targetId.isEmpty,
@@ -927,7 +927,7 @@ final class AppModel: ObservableObject {
             return
         }
         tokenResult = "正在检查本机是否已有该设备..."
-        Task {
+        Task { [self] in
             _ = await ensureAgentStarted()
             let probe = await Task.detached { AgentBridge.claimProbe(trimmed) }.value
             if (probe["has_local_key"] as? Bool) == true {
@@ -960,7 +960,7 @@ final class AppModel: ObservableObject {
 
     private func startClaimToken(raw: String, rebuildKeys: Bool) {
         tokenResult = rebuildKeys ? "正在按确认重建密钥并绑定..." : "正在本机生成 Ed25519 密钥并向网关绑定..."
-        Task {
+        Task { [self] in
             _ = await ensureAgentStarted()
             let resp = await Task.detached { AgentBridge.claimToken(raw, rebuildKeys: rebuildKeys) }.value
             let nid = (resp["node_id"] as? String) ?? ""
