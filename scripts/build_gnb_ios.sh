@@ -219,9 +219,9 @@ for src in "${SOURCES[@]}"; do
     */gnb_core.c) EXTRA_CFLAGS=("${CORE_FLAGS[@]}") ;;
     */gnb_index_worker.c|*/gnb_secure_index_worker.c)
       # The extension cannot drain an entire paced discovery batch at stop.
-      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=gnb_ios_index_send -Dgnb_send_detect_probe=gnb_ios_detect_send)
+      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_send_to_address_through_all_sockets=mynet_mobile_index_send -Dgnb_send_detect_probe=mynet_mobile_detect_send)
       if [[ "$src" == */gnb_index_worker.c ]]; then
-        EXTRA_CFLAGS+=(-Dgnb_send_address_list_through_all_sockets=gnb_ios_index_list_send)
+        EXTRA_CFLAGS+=(-Dgnb_send_address_list_through_all_sockets=mynet_mobile_index_list_send)
       fi
       ;;
     *)                EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}") ;;
