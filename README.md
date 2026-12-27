@@ -22,12 +22,12 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 
 ### 选择 GNB 源码
 
-默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb` 或 `mynet_gnb_beta` 选择匹配的干净工作树。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
+默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb_integration` 或 `mynet_gnb` 导出锁定的 1.7.0-beta 产品源码。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
 
 ```bash
 make build-lib-ios build-lib-ios-sim
 # 在开发期间可显式选择其他共享工作树
-export MYNET_GNB_ROOT="$(cd ../mynet_gnb_beta && pwd)"
+export MYNET_GNB_ROOT="$(cd ../mynet_gnb_integration && pwd)"
 make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
 ```
 
