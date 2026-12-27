@@ -40,11 +40,15 @@ enum LocalApiClient {
         await request("GET", "/api/v1/config/cloud", timeout: 25)
     }
 
+    static func accelerationExits(_ node: String) async -> ApiResult {
+        await request("GET", "/api/v1/acceleration/devices?include_offline=1&consumer_node_id=" + node)
+    }
+
     static func getProxyPolicy() async -> ApiResult {
         await request("GET", "/api/v1/plugin/proxy")
     }
 
-    static func setProxyPolicy(enabled: Bool, exitNodeId: String?, exitVia: String?, region: String) async -> ApiResult {
+    static func setProxyPolicy(enabled: Bool, exitNodeId: String?, exitVia: String?, region: String, consumer: String? = nil) async -> ApiResult {
         var exits: [[String: Any]] = []
         if enabled, let nid = exitNodeId?.trimmingCharacters(in: .whitespaces), !nid.isEmpty {
             var exit: [String: Any] = [
@@ -67,7 +71,9 @@ enum LocalApiClient {
             "policy": "whitelist",
             "exits": exits,
         ]
-        return await request("POST", "/api/v1/plugin/proxy", body: ["policy": policy])
+        var body: [String: Any] = ["policy": policy]
+        if enabled, let consumer { body["acceleration_consumer_node_id"] = consumer }
+        return await request("POST", "/api/v1/plugin/proxy", body: body)
     }
 
     static func getPeerNames(ids: [String] = []) async -> [String: String] {

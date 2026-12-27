@@ -11,3 +11,18 @@ static inline int gnb_ios_measured_family(const gnb_node_t *node, uint64_t now) 
         now >= node->addr6_update_ts_sec && now - node->addr6_update_ts_sec <= 75) return 6;
     return 0;
 }
+
+static inline uint64_t gnb_ios_fresh_rx(uint64_t ts, uint64_t now) {
+    return ts && ts <= now && now - ts <= 75 ? ts : 0;
+}
+
+// Match Android's evidence rule. A stale route or missing ping is not a relay.
+static inline int gnb_ios_relay_active(const gnb_node_t *n, uint64_t now) {
+    uint64_t v4 = (n->udp_addr_status & GNB_NODE_STATUS_IPV4_PONG) && n->addr4_ping_latency_usec > 0
+        ? gnb_ios_fresh_rx(n->addr4_update_ts_sec, now) : 0;
+    uint64_t v6 = (n->udp_addr_status & GNB_NODE_STATUS_IPV6_PONG) && n->addr6_ping_latency_usec > 0
+        ? gnb_ios_fresh_rx(n->addr6_update_ts_sec, now) : 0;
+    uint64_t direct = v4 > v6 ? v4 : v6;
+    return (n->last_relay_nodeid && gnb_ios_fresh_rx(n->last_relay_node_ts_sec, now) > direct) ||
+           gnb_ios_fresh_rx(n->relay_receive_ts_sec, now) > direct;
+}

@@ -10,7 +10,14 @@ struct PeerInfo: Identifiable, Equatable {
     var tx: UInt64
     var lastSeen: UInt64
 
-    var online: Bool { direct || latencyMs > 0 }
+    var connectionStatus = ""
+    var transport = ""
+    var online: Bool { direct || connectionStatus == "relay" }
+    var linkLabel: String {
+        guard online else { return "未连接" }
+        if transport == "utc_tcp" { return "UTC · TCP" }
+        return direct ? "直连" : "中继"
+    }
 }
 
 enum GnbIPCCommand: String {
@@ -41,6 +48,12 @@ struct GnbStatusPayload: Codable {
     var proxyEnabled: Bool?
     var proxyClient: Bool?
     var smartDns: Bool?
+    // Health belongs to the tunnel while the foreground agent is passive.
+    var controlSample: TimeInterval?
+    var controlHeartbeat: Bool?
+    var controlLastBeat: TimeInterval?
+    var controlWS: Bool?
+    var controlTimeout: Bool?
 }
 
 enum GnbStatusStore {
@@ -64,7 +77,9 @@ enum GnbStatusStore {
                 latencyMs: (obj["latency_ms"] as? NSNumber)?.intValue ?? 0,
                 rx: UInt64(max(0, (obj["rx"] as? NSNumber)?.int64Value ?? 0)),
                 tx: UInt64(max(0, (obj["tx"] as? NSNumber)?.int64Value ?? 0)),
-                lastSeen: UInt64(max(0, (obj["last_seen"] as? NSNumber)?.int64Value ?? 0))
+                lastSeen: UInt64(max(0, (obj["last_seen"] as? NSNumber)?.int64Value ?? 0)),
+                connectionStatus: obj["connection_status"] as? String ?? "",
+                transport: obj["transport"] as? String ?? ""
             )
         }
     }

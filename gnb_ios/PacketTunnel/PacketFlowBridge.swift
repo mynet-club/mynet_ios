@@ -10,6 +10,13 @@ final class PacketFlowBridge {
     private var gnbFd: Int32 = -1
     private var isRunning = false
     private let lock = NSLock()
+    private var progress = TunnelProgress()
+
+    func snapshot() -> TunnelProgress {
+        lock.lock()
+        defer { lock.unlock() }
+        return progress
+    }
     private let outboundQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.outbound", qos: .userInitiated)
 
     init(packetFlow: NEPacketTunnelFlow) {
@@ -80,6 +87,9 @@ final class PacketFlowBridge {
             self.lock.lock()
             let active = self.isRunning
             let fd = self.swiftFd
+            if active && packets.contains(where: TunnelProgress.expectsReply) {
+                self.progress.requests &+= 1
+            }
             self.lock.unlock()
 
             guard active, fd >= 0 else { return }
@@ -146,11 +156,68 @@ final class PacketFlowBridge {
                     // This queue runs one long-lived work item. Release the
                     // Objective-C bridges to NSArray/NSData after each batch.
                     autoreleasepool {
-                        _ = self.packetFlow.writePackets(packets, withProtocols: protocols)
+                        if self.packetFlow.writePackets(packets, withProtocols: protocols) {
+                            self.lock.lock()
+                            self.progress.deliveries &+= 1
+                            self.lock.unlock()
+                        }
                     }
                 }
                 if finished { break }
             }
         }
+    }
+}
+
+// Count batches, not bytes. A peer's in_bytes can grow on our own sends.
+struct TunnelProgress {
+    var requests: UInt64 = 0
+    var deliveries: UInt64 = 0
+
+    static func expectsReply(_ packet: Data) -> Bool {
+        packet.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+            guard p.count >= 20, p[0] >> 4 == 4, p[6] & 0x1f == 0, p[7] == 0 else { return false }
+            let offset = Int(p[0] & 15) * 4
+            guard offset >= 20, p.count >= offset + 8 else { return false }
+            if p[9] == IPPROTO_ICMP { return p[offset] == 8 }
+            return p[9] == IPPROTO_TCP && p.count >= offset + 20 && p[offset + 13] & 0x12 == 2
+        }
+    }
+}
+
+// Only one additional socket refresh per cellular transition. Require
+// sustained unanswered requests so idle tunnels and UDP uploads stay up.
+struct CellularRecovery {
+    private let deadline: TimeInterval
+    private var previous: TunnelProgress
+    private var firstUnanswered: TimeInterval?
+
+    init(now: TimeInterval, progress: TunnelProgress) {
+        deadline = now + 40
+        previous = progress
+    }
+
+    mutating func sample(now: TimeInterval, progress: TunnelProgress) -> Bool {
+        defer { previous = progress }
+        guard now <= deadline else { return false }
+        if progress.deliveries != previous.deliveries || progress.requests == previous.requests {
+            firstUnanswered = nil
+            return false
+        }
+        guard let start = firstUnanswered else {
+            firstUnanswered = now
+            return false
+        }
+        return now - start >= 5
+    }
+}
+
+struct CellularLease {
+    var address: UInt32?
+
+    mutating func changed(to next: UInt32?) -> Bool {
+        guard let next, next != 0 else { return false }
+        defer { address = next }
+        return address != nil && address != next
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 import NetworkExtension
 import os
@@ -9,6 +10,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var lastPhysicalSignature: String?
     private var rebindWorkItem: DispatchWorkItem?
+    private var lease = CellularLease()
+    private var recovery: CellularRecovery?
+    private var pathRecovery: DispatchWorkItem?
     private let controlQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.control")
     private let statusQueue = DispatchQueue(label: "club.mynet.gnb.tunnel.status")
     private var agentGeneration: Int64 = 0
@@ -174,9 +178,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.pendingRebind = false
             self.pathMonitor?.cancel()
             self.pathMonitor = nil
+            self.recovery = nil
+            self.lease = CellularLease()
             self.lastPhysicalSignature = nil
             self.rebindWorkItem?.cancel()
             self.rebindWorkItem = nil
+            self.pathRecovery?.cancel()
+            self.pathRecovery = nil
             self.activeTunFd = -1
             self.activeSpec = nil
             self.activeConfDir = nil
@@ -256,6 +264,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             autoreleasepool {
+                self.controlQueue.async { [weak self] in
+                    guard let self, self.agentGeneration == generation else { return }
+                    self.checkCellularPath()
+                }
                 let status = self.currentStatusPayload(useSharedBuffer: true)
                 #if DEBUG
                 self.logger.debug("Tunnel budget remaining=\(os_proc_available_memory() / 1024, privacy: .public) KiB rx=\(status.rxBytes ?? 0, privacy: .public) tx=\(status.txBytes ?? 0, privacy: .public)")
@@ -317,6 +329,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status.startedAt = startedAt > 0 ? startedAt : nil
             status.mode = activeMode.rawValue
             status.smartDns = smartDnsEnabled
+            if status.running {
+                let control = AgentBridge.getState()
+                if control.started, control.generation == agentGeneration,
+                   let uuid = status.uuid, String(uuid) == control.nodeId {
+                    status.controlSample = Date().timeIntervalSince1970
+                    status.controlHeartbeat = control.heartbeatOk
+                    status.controlLastBeat = control.lastHeartbeatAt
+                    status.controlWS = control.wsConnected
+                    status.controlTimeout = !control.heartbeatOk && control.lastError.hasPrefix("heartbeat:") &&
+                        (control.lastError.contains("timeout") || control.lastError.contains("deadline exceeded"))
+                }
+            }
         }
         return status
     }
@@ -425,26 +449,63 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
+    // NWPath can stay satisfied with the same pdp_ip interface across a
+    // carrier lease change. Keep the address in memory only.
+    private static func cellularIPv4(_ path: Network.NWPath) -> UInt32? {
+        guard path.status == .satisfied, path.usesInterfaceType(.cellular),
+              !path.usesInterfaceType(.wifi),
+              let name = path.availableInterfaces.first(where: { $0.type == .cellular })?.name else { return nil }
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return nil }
+        defer { freeifaddrs(head) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let iface = cursor?.pointee {
+            cursor = iface.ifa_next
+            guard let addr = iface.ifa_addr, addr.pointee.sa_family == AF_INET,
+                  String(cString: iface.ifa_name) == name else { continue }
+            return addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        }
+        return nil
+    }
+
+    private func checkCellularPath() {
+        guard !isStopping, !isRebinding, rebindWorkItem == nil,
+              let path = pathMonitor?.currentPath, path.status == .satisfied,
+              path.usesInterfaceType(.cellular), !path.usesInterfaceType(.wifi),
+              Self.physicalInterfaceSignature(for: path) == lastPhysicalSignature else { return }
+        if lease.changed(to: Self.cellularIPv4(path)) {
+            appendTunnelLog("cellular IPv4 changed, refreshing path")
+            scheduleSocketRebind(delay: 0.3, checkPath: true)
+            return
+        }
+        guard let bridge = flowBridge,
+              recovery?.sample(now: ProcessInfo.processInfo.systemUptime, progress: bridge.snapshot()) == true else { return }
+        recovery = nil
+        refreshSockets("unanswered cellular requests")
+    }
+
+    private func refreshSockets(_ reason: String) {
+        let rc = gnb_ios_rebind_sockets()
+        appendTunnelLog("path recovery: \(reason), socket rebind=\(rc)")
+        if rc == 1 {
+            MynetAgentNetworkRebound(agentGeneration)
+        } else {
+            cancelTunnelWithError(NSError(domain: "GnbSocketRecovery", code: Int(rc)))
+        }
+    }
+
     private static func physicalInterfaceSignature(for path: Network.NWPath) -> String {
         guard path.status == .satisfied else {
             return "unsatisfied"
         }
-        let ifaces = path.availableInterfaces
-            .filter { iface in
-                switch iface.type {
-                case .wifi, .cellular, .wiredEthernet:
-                    return true
-                default:
-                    return false
-                }
-            }
-            .map { "\($0.type):\($0.name)" }
-            .sorted()
-        // Available interfaces may stay identical when the active bearer changes.
-        let active = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet]
-            .filter { path.usesInterfaceType($0) }
-            .map { String(describing: $0) }.joined(separator: ",")
-        return "\(ifaces.joined(separator: ","))|active=\(active)|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)"
+        // NWPath may list en0 before association and list each interface
+        // twice (IPv4/IPv6). Rebind only when the active bearer changes.
+        let physical = path.availableInterfaces.filter {
+            $0.type == .cellular || $0.type == .wifi || $0.type == .wiredEthernet
+        }
+        let active = physical.filter { path.usesInterfaceType($0.type) }
+        let names = Set((active.isEmpty ? physical : active).map { "\($0.type):\($0.name)" })
+        return "\(names.sorted().joined(separator: ","))|v4=\(path.supportsIPv4)|v6=\(path.supportsIPv6)"
     }
 
     private func startPathMonitor() {
@@ -457,27 +518,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let sig = Self.physicalInterfaceSignature(for: path)
                 let prev = self.lastPhysicalSignature
                 self.lastPhysicalSignature = sig
+                guard sig != prev else { return }
+                self.lease = CellularLease(address: Self.cellularIPv4(path))
+                self.recovery = nil
+                self.rebindWorkItem?.cancel()
+                self.rebindWorkItem = nil
                 if prev == nil {
                     self.appendTunnelLog("path initial: \(sig)")
                     return
                 }
-                guard sig != prev else { return }
+                self.pathRecovery?.cancel()
+                self.pathRecovery = nil
                 self.logger.info("physical path changed: \(prev ?? "nil", privacy: .public) -> \(sig, privacy: .public)")
                 self.appendTunnelLog("path changed: \(prev ?? "nil") -> \(sig)")
                 guard path.status == .satisfied else { return }
-                self.scheduleSocketRebind(delay: 0.6)
+                self.scheduleSocketRebind(delay: 0.6, checkPath: true)
             }
             self.pathMonitor = monitor
             monitor.start(queue: self.controlQueue)
         }
     }
 
-    private func scheduleSocketRebind(delay: TimeInterval) {
+    private func scheduleSocketRebind(delay: TimeInterval, checkPath: Bool = false) {
         controlQueue.async { [weak self] in
             guard let self, !self.isStopping else { return }
             self.rebindWorkItem?.cancel()
+            self.recovery = nil
+            self.pathRecovery?.cancel()
+            self.pathRecovery = nil
             let item = DispatchWorkItem { [weak self] in
-                self?.performTunnelRebind()
+                self?.rebindWorkItem = nil
+                self?.performTunnelRebind(checkPath: checkPath)
             }
             self.rebindWorkItem = item
             self.controlQueue.asyncAfter(deadline: .now() + delay, execute: item)
@@ -488,7 +559,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Re-applies NEPacketTunnelNetworkSettings so iOS re-attaches utun routes,
     /// excludedRoutes, and DNS to the new physical interface (Wi-Fi <-> 5G),
     /// then restarts gnb_core with fresh UDP sockets on the new interface.
-    private func performTunnelRebind() {
+    private func performTunnelRebind(checkPath: Bool) {
         guard !isStopping else { return }
         if isRebinding {
             pendingRebind = true
@@ -497,6 +568,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let spec = activeSpec, let confDir = activeConfDir, activeTunFd >= 0 else {
             return
         }
+        let signature = lastPhysicalSignature
         isRebinding = true
         pendingRebind = false
         reasserting = true
@@ -533,10 +605,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.appendTunnelLog("rebind done: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
                 if self.pendingRebind {
                     self.pendingRebind = false
-                    self.scheduleSocketRebind(delay: 0.6)
+                    self.scheduleSocketRebind(delay: 0.6, checkPath: true)
+                } else if checkPath, error == nil, rc == 0, let signature,
+                          signature == self.lastPhysicalSignature {
+                    self.checkReboundPath(signature)
                 }
             }
         }
+    }
+
+    // A satisfied NWPath can precede usable UDP on the new bearer. If the
+    // first signed PING was lost, waiting for the ordinary heartbeat takes
+    // 37s. Reopen once, keeping the tunnel and its route settings in place.
+    private func checkReboundPath(_ signature: String) {
+        pathRecovery?.cancel()
+        if pathMonitor?.currentPath.usesInterfaceType(.cellular) == true, let bridge = flowBridge {
+            recovery = CellularRecovery(now: ProcessInfo.processInfo.systemUptime, progress: bridge.snapshot())
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopping, !self.isRebinding,
+                  self.lastPhysicalSignature == signature,
+                  self.pathMonitor?.currentPath.status == .satisfied else { return }
+            self.pathRecovery = nil
+            let status = self.currentStatusPayload()
+            guard status.running, status.peersOnline == 0, status.rxBytes == 0,
+                  let total = status.peersTotal, total > 0 else { return }
+            self.refreshSockets("no peer response")
+            self.recovery = nil
+        }
+        pathRecovery = item
+        controlQueue.asyncAfter(deadline: .now() + 4, execute: item)
     }
 
     private func appendTunnelLog(_ message: String) {

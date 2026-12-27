@@ -128,8 +128,8 @@ struct PeerRowCard: View {
     private var badge: (text: String, fg: Color, bg: Color) {
         if isSelf { return ("本机", Palette.blueDark, Palette.blueSoft2) }
         if !online { return ("离线", Palette.textSecondary, Palette.slateSoft) }
-        if peer.direct { return ("直连", Palette.greenDark, Palette.greenSoft) }
-        return ("中继", Palette.amberDark, Palette.amberSoft)
+        if peer.direct { return (peer.linkLabel, Palette.greenDark, Palette.greenSoft) }
+        return (peer.linkLabel, Palette.amberDark, Palette.amberSoft)
     }
 
     var body: some View {

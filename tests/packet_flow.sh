@@ -51,3 +51,52 @@ bridge.closeGnbEnd()
 SWIFT
 xcrun swiftc -O "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check"
+
+# Exercise the same progress sampler the PacketTunnel uses after a handoff.
+sed '/^import NetworkExtension/d' gnb_ios/PacketTunnel/PacketFlowBridge.swift | sed -n '1,2p;/^struct TunnelProgress/,$p' > "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'SWIFT'
+var syn = Data(repeating: 0, count: 40)
+syn[0] = 0x45
+syn[9] = 6
+syn[33] = 2
+precondition(TunnelProgress.expectsReply(syn))
+syn[33] = 0x12
+precondition(!TunnelProgress.expectsReply(syn))
+syn[9] = 17
+precondition(!TunnelProgress.expectsReply(syn))
+syn[9] = 1
+syn[20] = 8
+precondition(TunnelProgress.expectsReply(syn))
+syn[7] = 1
+precondition(!TunnelProgress.expectsReply(syn))
+precondition(!TunnelProgress.expectsReply(Data()))
+
+var progress = TunnelProgress()
+var watch = CellularRecovery(now: 0, progress: progress)
+func sample(_ seconds: Double, send: Bool = true, receive: Bool = false) -> Bool {
+    if send { progress.requests += 1 }
+    if receive { progress.deliveries += 1 }
+    return watch.sample(now: seconds, progress: progress)
+}
+precondition(!sample(2, receive: true))
+precondition(!sample(4))
+precondition(!sample(6))
+precondition(!sample(8, send: false))
+precondition(!sample(10))
+precondition(!sample(12))
+precondition(!sample(14, receive: true))
+precondition(!sample(16))
+precondition(!sample(18))
+precondition(!sample(20))
+precondition(sample(22))
+precondition(!sample(42))
+var lease = CellularLease()
+precondition(!lease.changed(to: 10))
+precondition(!lease.changed(to: nil))
+precondition(!lease.changed(to: 0))
+precondition(lease.changed(to: 11))
+precondition(!lease.changed(to: 11))
+print("Cellular recovery tests passed")
+SWIFT
+xcrun swiftc "$tmp/main.swift" -o "$tmp/recovery"
+"$tmp/recovery"

@@ -75,19 +75,27 @@ struct RouteModePicker: View {
 struct ProxyExitPicker: View {
     @ObservedObject var model: AppModel
     @State private var offlineExpanded = false
+    @State private var grants: [String: AppModel.ExitGrant] = [:]
+    @State private var grantScope = ""
+    @State private var loadError = false
 
     var body: some View {
         let result = model.exitCandidates()
-        let usable = result.usable
-        let offline = result.offline
+        let cloud = model.loggedIn
+        let valid = grantScope == model.exitIdentity
+        let usable = result.usable.filter { !cloud || (valid && grants[$0.id]?.allowed == true) }
+        let offline = result.offline.filter { !cloud || (valid && grants[$0.id]?.allowed == true) }
+        let shown = Set((usable + offline).map(\.id))
+        let unavailable = cloud && valid ? grants.keys.filter { !shown.contains($0) }.sorted() : []
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("选择代理出口")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(Palette.textPrimary)
-                Text(model.running
-                     ? "优先展示具备转发能力且当前在线可达的对端节点"
-                     : "隧道尚未连接，以下为配置中的对端节点（建议连接后按在线状态选点）")
+                Text(!cloud ? "本地代理配置 · 未核验账号加速权限" :
+                     !valid ? "正在核验出口权限…" :
+                     loadError ? "无法核验出口权限，请检查登录状态后重试" :
+                     "仅列出当前设备获准使用的出口。普通节点可互访，但不能作为账号加速出口。")
                     .font(.system(size: 12))
                     .foregroundColor(Palette.textSecondary)
                     .padding(.top, 4)
@@ -109,7 +117,7 @@ struct ProxyExitPicker: View {
                 if usable.isEmpty {
                     ExitCardView(
                         title: "暂无在线可用出口节点",
-                        subtitle: model.running ? "当前没有在线可达的对端节点，请等待节点上线或检查网络" : "请先同步配置或连接组网",
+                        subtitle: cloud ? "请检查设备授权、绑定与连接状态" : model.running ? "当前没有在线可达的对端节点，请等待节点上线或检查网络" : "请先同步配置或连接组网",
                         badgeText: nil,
                         badgeBg: Palette.slateSoft,
                         badgeFg: Palette.textSecondary,
@@ -121,7 +129,7 @@ struct ProxyExitPicker: View {
                         let p = c.peer
                         let badge = badgeText(c)
                         ExitCardView(
-                            title: model.displayNodeName(p.id),
+                            title: cloud ? (grants[p.id]?.name ?? p.id) : model.displayNodeName(p.id),
                             subtitle: "\(p.ip)\(latencyPart(p)) · ID \(p.id)",
                             badgeText: badge.text,
                             badgeBg: badge.bg,
@@ -135,6 +143,11 @@ struct ProxyExitPicker: View {
                     }
                 }
 
+                ForEach(unavailable, id: \.self) { id in
+                    if let grant = grants[id] {
+                        Text(grant.name + " · " + grant.reason).font(.footnote).padding(.vertical, 6)
+                    }
+                }
                 if !offline.isEmpty {
                     Button(action: { offlineExpanded.toggle() }) {
                         Text(offlineExpanded
@@ -170,6 +183,17 @@ struct ProxyExitPicker: View {
             }
             .padding(16)
         }
+        .task(id: model.exitIdentity) {
+            let identity = model.exitIdentity
+            grantScope = ""
+            grants = [:]
+            guard model.loggedIn else { return }
+            let result = await model.exitGrants()
+            guard !Task.isCancelled, identity == model.exitIdentity else { return }
+            grants = result ?? [:]
+            loadError = result == nil
+            grantScope = identity
+        }
     }
 
     private func latencyPart(_ p: PeerInfo) -> String {
@@ -180,7 +204,8 @@ struct ProxyExitPicker: View {
     private func badgeText(_ c: AppModel.ExitCandidate) -> (text: String, bg: Color, fg: Color) {
         let p = c.peer
         let text: String
-        if c.recommended && model.running {
+        if p.transport == "utc_tcp" && p.online { text = p.linkLabel }
+        else if c.recommended && model.running {
             text = "推荐 · \(p.direct ? "直连" : "中继")"
         } else if c.recommended {
             text = "推荐出口"
@@ -508,7 +533,7 @@ struct PeerDetailView: View {
                     detailRow("节点 ID", peer.id.isEmpty ? "-" : peer.id)
                     detailRow("虚拟 IP", peer.ip.isEmpty ? "-" : peer.ip)
                     detailRow("状态", !online ? "离线" : (isSelf ? "本机 · 在线" : "在线"))
-                    detailRow("链路", !online ? "不可达" : (peer.direct ? "直连" : "中继"))
+                    detailRow("链路", peer.linkLabel)
                     if peer.latencyMs > 0 { detailRow("延迟", "\(peer.latencyMs) ms") }
                     detailRow("收 / 发", "↓\(fmtBytes(peer.rx))  ↑\(fmtBytes(peer.tx))")
                     if isSelf {

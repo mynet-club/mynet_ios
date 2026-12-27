@@ -24,7 +24,8 @@ void gnb_send_detect_probe(gnb_core_t *core, uint64_t peer, gnb_address_t *dst,
                            gnb_payload16_t *packet, uint32_t interval) {
     assert(core->ctl_block->core_zone->gnb_core_flag == GNB_CORE_FLAG_START);
     assert(peer == UINT64_C(0x100000002));
-    assert(dst == &address && packet == &payload && interval == 50000);
+    assert(dst == &address && packet == &payload);
+    assert(interval == (core->probe ? 0 : 50000));
     detects++;
 }
 
@@ -41,6 +42,14 @@ int main(void) {
     peer.addr6_update_ts_sec = 170;
     peer.addr6_ping_latency_usec = 900;
     assert(gnb_ios_measured_family(&peer, 176) == 6);
+    peer.relay_receive_ts_sec = 171;
+    assert(gnb_ios_relay_active(&peer, 176));
+    peer.relay_receive_ts_sec = 170;
+    assert(!gnb_ios_relay_active(&peer, 176));
+    peer.last_relay_nodeid = 7;
+    peer.last_relay_node_ts_sec = 175;
+    assert(gnb_ios_relay_active(&peer, 176));
+    assert(!gnb_ios_relay_active(&peer, 251));
     peer.udp_addr_status = 0;
     assert(gnb_ios_measured_family(&peer, 176) == 0);
     puts("PASS measured link: static, clock, expiry, IPv6, missing PONG");
@@ -63,6 +72,11 @@ int main(void) {
     gnb_ios_detect_send(&core, UINT64_C(0x100000002), &address, &payload, 50000);
     gnb_ios_index_send(&core, &address, &payload, 50000);
     assert(sends == 2 && detects == 2);
+    core.probe = (void *)&core; // non-null marker only
+    gnb_ios_detect_send(&core, UINT64_C(0x100000002), &address, &payload, 50000);
+    assert(detects == 3);
+    core.probe = NULL;
+    puts("PASS managed DETECT without blocking the shared index worker");
     puts("PASS index stop: 1 live, 1024 suppressed, 1 restarted");
     return 0;
 }

@@ -155,7 +155,11 @@ void gnb_ios_index_send(gnb_core_t *core, gnb_address_t *address,
 void gnb_ios_detect_send(gnb_core_t *core, uint64_t peer, gnb_address_t *address,
                          gnb_payload16_t *payload, uint32_t interval_usec) {
     if (core->ctl_block->core_zone->gnb_core_flag == GNB_CORE_FLAG_START) {
-        gnb_send_detect_probe(core, peer, address, payload, interval_usec);
+        // Managed sends already consume the shared 20/s budget per socket.
+        // Sleeping here also stalls ordinary replies and signed PUSH processing
+        // on the same index worker until the grant has expired.
+        const uint32_t delay = (core->probe && peer) ? 0 : interval_usec;
+        gnb_send_detect_probe(core, peer, address, payload, delay);
     }
 }
 
@@ -379,11 +383,12 @@ int gnb_ios_get_status_json(char *buf, size_t buf_size) {
             if (node->uuid64 == g_gnb_core->local_node->uuid64) {
                 continue;
             }
-            if (gnb_ios_measured_family(node, g_gnb_core->now_time_sec)) {
+            if (gnb_ios_measured_family(node, g_gnb_core->now_time_sec) ||
+                gnb_ios_relay_active(node, g_gnb_core->now_time_sec)) {
                 online++;
             }
-            in_bytes  += node->in_bytes;
-            out_bytes += node->out_bytes;
+            in_bytes  += node->out_bytes;
+            out_bytes += node->in_bytes;
         }
 
         char ip4[GNB_IP6_PORT_STRING_SIZE];
@@ -443,7 +448,7 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
 
     off += (size_t)snprintf(buf + off, buf_size - off, "[");
     int first = 1;
-    for (uint64_t i = 0; i < node_num && off + 320 < buf_size; i++) {
+    for (uint64_t i = 0; i < node_num && off + 400 < buf_size; i++) {
         gnb_node_t *n = &ctl->node_zone->node[i];
         if (n->uuid64 == local_uuid) {
             continue;
@@ -478,20 +483,22 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                 }
             }
         }
-        int direct = gnb_ios_measured_family(n, g_gnb_core->now_time_sec);
+        int relay = gnb_ios_relay_active(n, g_gnb_core->now_time_sec);
+        int direct = relay ? 0 : gnb_ios_measured_family(n, g_gnb_core->now_time_sec);
         int64_t latency = direct == 6 ? n->addr6_ping_latency_usec : n->addr4_ping_latency_usec;
         long long latency_ms = direct ? (long long)(latency / 1000) : 0;
         off += (size_t)snprintf(buf + off, buf_size - off,
-                 "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"direct\":%s,\"latency_ms\":%lld,"
+                 "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"latency_ms\":%lld,"
                  "\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu}",
                  first ? "" : ",",
                  (unsigned long long)n->uuid64,
                  ip4,
                  wan_ip4,
+                 relay ? "relay" : direct ? "direct" : "disconnected",
                  direct ? "true" : "false",
                  latency_ms,
-                 (unsigned long long)n->in_bytes,
                  (unsigned long long)n->out_bytes,
+                 (unsigned long long)n->in_bytes,
                  (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec));
         first = 0;
     }

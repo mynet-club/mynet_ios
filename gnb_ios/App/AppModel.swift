@@ -228,7 +228,17 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshFromAgent() async {
-        let snap = await Task.detached { AgentBridge.getState() }.value
+        var snap = await Task.detached { AgentBridge.getState() }.value
+        if tunnel.vpnStatus == .connected, let live = GnbStatusStore.readStatus(),
+           live.running, let uuid = live.uuid, String(uuid) == snap.nodeId,
+           let sample = live.controlSample, (0...8).contains(Date().timeIntervalSince1970 - sample),
+           let heartbeat = live.controlHeartbeat, let ws = live.controlWS {
+            snap.heartbeatOk = heartbeat
+            snap.lastHeartbeatAt = live.controlLastBeat ?? 0
+            snap.wsConnected = ws
+            if snap.lastError.hasPrefix("heartbeat:") { snap.lastError = "" }
+            if live.controlTimeout == true { snap.lastError = "heartbeat: timeout" }
+        }
         agentState = snap
         let settings = probeSettings(snap)
         probeEnabled = settings?.enabled ?? false
@@ -245,7 +255,8 @@ final class AppModel: ObservableObject {
                     "rx": totalRx, "tx": totalTx, "measured": peers.filter { $0.direct }.count,
                     "heartbeat": snap.heartbeatOk, "ws": snap.wsConnected,
                     "lastBeat": snap.lastHeartbeatAt,
-                    "timeout": snap.lastError.contains("timeout") || snap.lastError.contains("deadline exceeded")]
+                    "timeout": !snap.heartbeatOk && snap.lastError.hasPrefix("heartbeat:") &&
+                        (snap.lastError.contains("timeout") || snap.lastError.contains("deadline exceeded"))]
                 if let data = try? JSONSerialization.data(withJSONObject: summary) {
                     try? data.write(to: url, options: .atomic)
                 }
@@ -259,7 +270,7 @@ final class AppModel: ObservableObject {
         nodeId = snap.nodeId
         wsConnected = snap.wsConnected
         heartbeatOk = snap.heartbeatOk
-        if snap.lastHeartbeatAt > 0 { lastHeartbeatAt = snap.lastHeartbeatAt }
+        lastHeartbeatAt = snap.lastHeartbeatAt
         if !snap.observedIp.isEmpty { observedIp = snap.observedIp }
         bundleRevision = snap.bundleRevision
         if !snap.lastError.isEmpty {
@@ -518,11 +529,12 @@ final class AppModel: ObservableObject {
         guard let p = exitPeer else {
             return ("出口探测中…", Palette.textSecondary)
         }
+        if p.transport == "utc_tcp" && p.online { return (p.linkLabel, Palette.blueDark) }
         if p.direct {
             return (p.latencyMs > 0 ? "直连 · \(p.latencyMs)ms" : "直连", Palette.greenDark)
         }
-        if p.latencyMs > 0 {
-            return ("延迟 · \(p.latencyMs)ms", Palette.blueDark)
+        if p.online {
+            return (p.linkLabel, Palette.blueDark)
         }
         return ("出口离线", Color(hex: "#B45309"))
     }
@@ -735,17 +747,58 @@ final class AppModel: ObservableObject {
         }
     }
 
+    struct ExitGrant {
+        let allowed: Bool
+        let name: String
+        let reason: String
+    }
+
+    var exitIdentity: String { [gatewayHost, agentState.tenantId, email, nodeId, String(loggedIn), String(agentState.generation)].joined(separator: "|") }
+
+    func exitGrants() async -> [String: ExitGrant]? {
+        let identity = exitIdentity
+        guard loggedIn, UInt64(nodeId) != nil else { return nil }
+        let response = await LocalApiClient.accelerationExits(nodeId)
+        guard identity == exitIdentity, response.ok,
+              let capability = response.data?["capability"] as? [String: Any],
+              capability["effective_enabled"] as? Bool == true,
+              let devices = response.data?["devices"] as? [[String: Any]] else { return nil }
+        var grants: [String: ExitGrant] = [:]
+        for d in devices {
+            guard let id = d["node_id"] as? String, id != nodeId else { continue }
+            grants[id] = ExitGrant(allowed: d["selectable"] as? Bool == true && d["bound"] as? Bool != false,
+                                  name: d["node_name"] as? String ?? id,
+                                  reason: d["unavailable_reason"] as? String ?? "当前链路不可用")
+        }
+        for d in response.data?["excluded"] as? [[String: Any]] ?? [] {
+            guard let id = d["node_id"] as? String, grants[id] == nil, id != nodeId else { continue }
+            grants[id] = ExitGrant(allowed: false, name: d["node_name"] as? String ?? id,
+                                   reason: d["reason"] as? String ?? "不可用")
+        }
+        return grants
+    }
+
     func applyProxyExit(enable: Bool, nodeId: String?, vip: String?) {
         let targetId = enable ? (nodeId ?? "") : ""
         let targetVia = enable ? (vip ?? "") : ""
+        let identity = exitIdentity
         Task { [self] in
             _ = await ensureAgentStarted()
+            if enable && loggedIn {
+                guard let grants = await exitGrants(), grants[targetId]?.allowed == true else {
+                    showToast("无法确认出口权限，请重新选择")
+                    return
+                }
+            }
+            guard identity == exitIdentity else { return }
             let res = await LocalApiClient.setProxyPolicy(
                 enabled: enable && !targetId.isEmpty,
                 exitNodeId: targetId.isEmpty ? nil : targetId,
                 exitVia: targetVia.isEmpty ? nil : targetVia,
-                region: region
+                region: region,
+                consumer: loggedIn ? self.nodeId : nil
             )
+            guard identity == exitIdentity else { return }
             if res.ok {
                 proxyExitId = enable && !targetId.isEmpty ? targetId : ""
                 proxyExitVia = enable && !targetId.isEmpty ? targetVia : ""

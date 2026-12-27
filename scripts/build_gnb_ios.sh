@@ -188,6 +188,7 @@ SOURCES=(
   "${GNB_DIR}/src/packet_filter/gnb_pf_dump.c"
 
   # iOS driver & bridge
+  "${ROOT_DIR}/../mynet_agent/shared/mobilegnb/endpoint.c"
   "${NATIVE_DIR}/gnb_drv_ios.c"
   "${NATIVE_DIR}/mynet_ios_dns.c"
   "${NATIVE_DIR}/gnb_ios_bridge.c"
@@ -210,6 +211,11 @@ for src in "${SOURCES[@]}"; do
   obj="${OBJ_DIR}/${parent}_${base}.o"
   case "${src}" in
     "${NATIVE_DIR}"/*) EXTRA_CFLAGS=("${CFLAGS_NATIVE[@]}") ;;
+    */mobilegnb/endpoint.c) EXTRA_CFLAGS=("${CFLAGS_NATIVE[@]}") ;;
+    */gnb_primary_worker.c|*/gnb_pf_worker.c)
+      # Bind the mobile host's endpoint filters at the worker boundary.
+      EXTRA_CFLAGS=("${CFLAGS_UPSTREAM[@]}" -Dgnb_pf_core_conf=mynet_mobile_pf_configure -Dgnb_pf_inet=mynet_mobile_pf_receive)
+      ;;
     */gnb_core.c) EXTRA_CFLAGS=("${CORE_FLAGS[@]}") ;;
     */gnb_index_worker.c|*/gnb_secure_index_worker.c)
       # The extension cannot drain an entire paced discovery batch at stop.
