@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -67,6 +68,13 @@ func handoffTestStatus(t *testing.T, addr string) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("status endpoint returned HTTP %d", resp.StatusCode)
+	}
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		return fmt.Errorf("read status response: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("empty status response")
 	}
 	return nil
 }
@@ -133,6 +141,7 @@ func TestListenerHandoffBidirectionalKeepsTCPAndHTTP(t *testing.T) {
 			attempts.Add(1)
 			if err := handoffTestStatus(t, addr); err != nil {
 				failures.Add(1)
+				t.Logf("probe %d: %v", attempts.Load(), err)
 			} else {
 				successes.Add(1)
 			}
