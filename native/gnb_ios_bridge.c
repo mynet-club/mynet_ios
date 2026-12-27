@@ -37,6 +37,7 @@ extern const gnb_ios_packet_ops mynet_ios_dns_ops;
 #include "gnb_utc.h"
 #include "gnb_probe_hooks.h"
 #include "gnb_ios_bridge.h"
+#include "gnb_ios_utc.h"
 #include "gnb_ios_discovery.h"
 #include "ed25519/ed25519.h"
 
@@ -260,6 +261,12 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
         return -4;
     }
 
+    if (ios_utc_start(core)) {
+        gnb_core_release(core);
+        gnb_ios_set_tun_fd(-1);
+        pthread_mutex_unlock(&g_state_lock);
+        return -6;
+    }
     gettimeofday(&core->now_timeval, NULL);
     core->now_time_sec  = (uint64_t)core->now_timeval.tv_sec;
     core->now_time_usec = (uint64_t)core->now_timeval.tv_sec * 1000000ULL +
@@ -278,6 +285,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
     if (0 != pthread_create(&g_loop_thread, NULL, ios_primary_loop, core)) {
         g_running = 0;
         gnb_core_stop(core);
+        ios_utc_stop();
         gnb_core_release(core);
         g_gnb_core = NULL;
         g_last_tun_fd = -1;
@@ -310,12 +318,20 @@ void gnb_ios_stop(void) {
     pthread_mutex_lock(&g_state_lock);
     if (NULL != core) {
         gnb_core_stop(core);
+        ios_utc_stop();
         gnb_core_release(core);
     }
     g_gnb_core = NULL;
     g_last_tun_fd = -1;
     gnb_ios_set_tun_fd(-1);
     pthread_mutex_unlock(&g_state_lock);
+}
+
+int gnb_ios_utc_healthy(void) {
+    pthread_mutex_lock(&g_state_lock);
+    int ok = !g_running || ios_utc_healthy();
+    pthread_mutex_unlock(&g_state_lock);
+    return ok;
 }
 
 int gnb_ios_is_running(void) {

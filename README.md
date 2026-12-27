@@ -33,6 +33,17 @@ make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
 
 静态库读取共享的 `mynet/extensions.list`，编入 Probe、Proxy 和 UTC。仅对核心选择 iOS TUN 驱动，普通和安全索引在停止或重绑期间都停止新探测。链接 Probe 不自动启用受管探测。显式指定源码路径会覆盖版本锁，仅用于开发。切换源码后重建静态库及 PacketTunnel。历史目录 `third_party/opengnb` 不再参与默认构建。
 
+### 嵌入式 UTC 依赖
+
+默认构建 ARM64，先在同级 mynet_utc 独立源码树构建对应 SDK 的静态库。OPENSSL_IOS_TARBALL 指向 OpenSSL 3.5.10 官方源码压缩包，脚本校验 SHA256。禁止混用 macOS、设备与模拟器产物。
+
+```bash
+(cd ../mynet_utc && bash scripts/dev/build-ios-utcd.sh iphoneos)
+(cd ../mynet_utc && bash scripts/dev/build-ios-utcd.sh iphonesimulator)
+```
+
+开发时可显式设置 MYNET_EMBED_UTCD=0 验证无承载拒绝路径，构建与 Xcode 校验需使用相同设置。启动时由 Agent 核对身份与历史，宿主等待租约和策略确认后才启动工作线程。连接失效时停止核心并通知系统，重新连接需重新取得有效代次。
+
 ### 依赖产物
 
 1. `dist/ios-arm64/libgnb_ios.a`（及模拟器 `dist/ios-sim-<arch>/libgnb_ios.a`）：`./scripts/build_gnb_ios.sh iphoneos|iphonesimulator`；无本机 iOS SDK 时可交叉编译（见脚本 `IOS_SDK_PATH`）。
@@ -84,7 +95,7 @@ GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build
 
 App 与 PacketTunnel 使用同一版本的 Agent 静态库。App Group 的 var/tunnel.control 独占锁由扩展持有，控制面任务退出后释放。App 持有自动控制权期间创建 var/app.control 标记，交接完成后删除；扩展最多等 3 秒，进程挂起、崩溃时仍能继续启动。App 每 2 秒检查共享状态，扩展运行时保留手动操作，停止自动 WS、心跳和后台拉取。先到的 VPN 状态通知等待交接，localapi 按独立的端口重试策略接管。App 处于被动状态时自身 WS 断开不代表隧道离线。
 
-共享身份变更由 projection.lock 串行，公共 Agent 以 var/identity.epoch 拦截同身份重新认领和 A→B→A 的旧任务。不要互传两个进程各自的 generation。未启用 iOS UTC 数据面。
+共享身份变更由 projection.lock 串行，公共 Agent 以 var/identity.epoch 拦截同身份重新认领和 A→B→A 的旧任务。不要互传两个进程各自的 generation。PacketTunnel 启用受管 UTC 数据面。普通节点无需 UTC 配置。受管历史、缺失能力、失效租约和启动未确认均不能降级为普通直连。真机换网、内存峰值及真实路径仍待验收。
 
 iPhone 13、iOS 27.0.1 开发签名实测，主 App 单独在线，启动 VPN 后 App 被动、扩展 WS 和心跳在线。结束主 App 后扩展独立上报，重新打开 App 未抢占。8096 在主进程退出后有约 7 秒连接空窗，随后扩展接管。接管短测扩展 phys_footprint 峰值约 12.9 MiB，不代表 Jetsam 压测通过。
 

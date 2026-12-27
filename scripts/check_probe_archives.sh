@@ -14,3 +14,11 @@ require_marker libmynet_agent.a probe.need
 require_marker libmynet_agent.a _MynetAgentNetworkRebound
 require_marker libgnb_ios.a probe.enabled
 require_marker libgnb_ios.a _gnb_ext_probe_ticket
+require_marker libmynet_agent.a _MynetUTCPrepareV2
+require_marker libmynet_agent.a _MynetUTCTickV2
+require_marker libmynet_agent.a _MynetUTCStopV2
+require_marker libgnb_ios.a _gnb_ios_utc_healthy
+if [ "${MYNET_EMBED_UTCD:-1}" = 1 ]; then
+    require_marker libgnb_ios.a _mn_utcd_start
+    require_marker libgnb_ios.a _mn_utcd_stop
+fi

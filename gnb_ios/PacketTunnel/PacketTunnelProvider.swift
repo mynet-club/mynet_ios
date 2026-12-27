@@ -123,7 +123,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         let err = NSError(
                             domain: "club.mynet.gnb",
                             code: Int(rc),
-                            userInfo: [NSLocalizedDescriptionKey: "gnb_ios_start failed with code \(rc)"]
+                            userInfo: [NSLocalizedDescriptionKey: rc == -6 ? "受管连接未就绪，请检查授权及连接状态" : "gnb_ios_start failed with code \(rc)"]
                         )
                         self.logger.error("gnb_ios_start failed: \(rc)")
                         self.failStart(err, completionHandler)
@@ -269,6 +269,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             autoreleasepool {
                 self.controlQueue.async { [weak self] in
                     guard let self, self.agentGeneration == generation else { return }
+                    guard !self.isStopping else { return }
+                    guard gnb_ios_utc_healthy() != 0 else {
+                        self.isStopping = true
+                        gnb_ios_stop()
+                        self.cancelTunnelWithError(NSError(domain: "MyNet.UTC", code: -6,
+                            userInfo: [NSLocalizedDescriptionKey: "受管连接已失效，请重新连接"]))
+                        return
+                    }
                     self.checkCellularPath()
                 }
                 var status = self.currentStatusPayload(useSharedBuffer: true)

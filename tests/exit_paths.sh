@@ -30,3 +30,11 @@ swiftc gnb_ios/Shared/GnbConfigParser.swift tests/startup_exit.swift -o "$tmp/de
 swiftc gnb_ios/App/ExitLinkState.swift tests/exit_link_state.swift -o "$tmp/link"
 "$tmp/link"
 bash tests/packet_flow.sh
+for capability in 0 1; do
+    extra=()
+    if [[ $capability == 1 ]]; then
+        extra=(-DMYNET_EMBED_UTCD=1 -I"${MYNET_UTC_ROOT:-../mynet_utc}/include")
+    fi
+    cc "${flags[@]}" ${extra[@]+"${extra[@]}"} tests/utc_gate.c -o "$tmp/utc"
+    "$tmp/utc"
+done

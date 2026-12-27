@@ -114,6 +114,15 @@ CFLAGS_NATIVE=(
   -Werror
 )
 
+# Host tests exercise the incapable path unless explicitly building for iOS.
+UTC_LIB=""
+if [[ "$MODE" != host && "${MYNET_EMBED_UTCD:-1}" == 1 ]]; then
+  UTC_ROOT="${MYNET_UTC_ROOT:-$ROOT_DIR/../mynet_utc}"
+  UTC_LIB="$UTC_ROOT/lib/$MODE/libutcd.a"
+  [[ -s "$UTC_LIB" ]] || { echo "Missing $UTC_LIB. Run scripts/dev/build-ios-utcd.sh $MODE in mynet_utc." >&2; exit 1; }
+  CFLAGS_NATIVE+=(-DMYNET_EMBED_UTCD=1 -I"$UTC_ROOT/include")
+fi
+
 SOURCES=(
   # Vendored zlib
   "${GNB_DIR}/libs/zlib/adler32.c"
@@ -233,6 +242,10 @@ done
 LIB_PATH="${OUT_DIR}/libgnb_ios.a"
 rm -f "${LIB_PATH}"
 "${AR}" rcs "${LIB_PATH}" "${OBJS[@]}"
+if [[ -n "$UTC_LIB" ]]; then
+  xcrun libtool -static -o "$LIB_PATH.tmp" "$LIB_PATH" "$UTC_LIB"
+  mv "$LIB_PATH.tmp" "$LIB_PATH"
+fi
 cp "${NATIVE_DIR}/gnb_ios_bridge.h" "${OUT_DIR}/"
 
 echo "==> Built: ${LIB_PATH} ($(wc -c < "${LIB_PATH}" | tr -d ' ') bytes)"
