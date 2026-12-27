@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mynet-club/mynet_agent/mobilebridge"
 	"github.com/mynet-club/mynet_agent/mynet"
 	"github.com/mynet-club/mynet_agent/mynetd"
 	"github.com/mynet-club/mynet_agent/mynetd/embedded"
@@ -17,7 +18,6 @@ import (
 	"github.com/mynet-club/mynet_agent/shared/config"
 	"github.com/mynet-club/mynet_agent/shared/creds"
 	"github.com/mynet-club/mynet_agent/shared/logger"
-	"github.com/mynet-club/mynet_agent/shared/proxysync"
 	"github.com/mynet-club/mynet_agent/shared/utils"
 )
 
@@ -166,19 +166,12 @@ func (a *mobileAgent) newLocalAPIServer() *localapi.Server {
 		Listen: addr,
 	})
 	api.Ops = a.opsForLocalAPI
-	api.DeviceFingerprint = creds.DeviceFingerprint
-	api.ProxyLoad = config.LoadProxyIntent
-	api.ProxySave = config.SaveProxyIntent
-	api.ProxySyncPlugin = proxysync.SyncPluginProxyFromPolicy
-	api.ProxyPluginExits = proxysync.PluginExits
+	mobilebridge.BindLocalAPI(api, &a.control)
 	api.SaveLoginSession = func(sess localapi.LoginSession) error {
 		_, err := a.change(func() error {
 			return creds.SaveCredential(&sess)
 		})
 		return err
-	}
-	api.GatewayStatus = func() map[string]any {
-		return embedded.GatewayStatusMap(a.control.Status())
 	}
 	return api
 }
