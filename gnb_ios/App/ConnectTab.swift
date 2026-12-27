@@ -108,9 +108,6 @@ struct ConnectTab: View {
             return ("● 正在重连...", Palette.amber)
         }
         if model.running {
-            if !model.proxyExitId.isEmpty && model.exitPeer?.online != true {
-                return ("● 等待出口", Palette.amber)
-            }
             return ("● 隧道已连接", Palette.green)
         }
         if model.tunnelError {
@@ -186,9 +183,9 @@ struct ConnectTab: View {
                         onTap: { if !model.observedIp.isEmpty { model.copyToClipboard(model.observedIp) } }
                     )
                 }
-                if model.selectedMode != .rule {
+                if model.selectedMode != .rule && model.exitLinkState != .localOnly && !model.proxyExitId.isEmpty {
                     MetaRow(
-                        label: "加速出口 IP",
+                        label: model.exitLinkState == .reachable ? "出口节点 IP" : "代理出口",
                         value: model.metaProxyIpText().text,
                         valueColor: model.metaProxyIpText().color,
                         onTap: {

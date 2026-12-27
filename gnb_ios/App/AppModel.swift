@@ -109,6 +109,10 @@ final class AppModel: ObservableObject {
     @Published var tunnelError: Bool = false
 
     // Proxy exit
+    private var exitReception = ExitReception()
+    @Published private var receivedFromExit = false
+    @Published private var activeExitClient: Bool?
+    @Published private var activeRouteMode: GnbRouteMode?
     @Published var proxyExitId: String = ""
     @Published var proxyExitVia: String = ""
 
@@ -366,6 +370,10 @@ final class AppModel: ObservableObject {
                 lastTickTx = s.txBytes ?? 0
                 lastSampleAt = Date().timeIntervalSince1970
             }
+            let sameNode = s.uuid.map { String($0) == nodeId } == true
+            activeRouteMode = sameNode ? s.mode.flatMap(GnbRouteMode.init(rawValue:)) : nil
+            activeExitClient = sameNode && activeRouteMode != nil && s.proxyEnabled != nil
+                ? (s.proxyEnabled == true ? s.proxyClient : false) : nil
             running = true
             virtualIp = (s.ip4?.isEmpty == false) ? (s.ip4 ?? "") : virtualIp
             if let st = s.startedAt, st > 0 {
@@ -377,8 +385,17 @@ final class AppModel: ObservableObject {
             totalRx = s.rxBytes ?? 0
             totalTx = s.txBytes ?? 0
             peers = GnbStatusStore.readPeers()
+            if activeExitClient == true, activeRouteMode != .rule, let peer = exitPeer {
+                receivedFromExit = exitReception.sample(peer: peer.id, bytes: peer.rx,
+                                                        now: ProcessInfo.processInfo.systemUptime)
+            } else {
+                clearExitReception()
+            }
         } else {
+            clearExitReception()
             running = false
+            activeExitClient = nil
+            activeRouteMode = nil
             if vpnStatus == .disconnected || vpnStatus == .invalid {
                 let statusErr = GnbStatusStore.readLastError()
                 if !statusErr.isEmpty {
@@ -505,12 +522,26 @@ final class AppModel: ObservableObject {
         return peers.first { $0.id == proxyExitId }
     }
 
+    private func clearExitReception() {
+        exitReception = ExitReception()
+        if receivedFromExit { receivedFromExit = false }
+    }
+
+    var exitLinkState: ExitLinkState {
+        ExitLinkState.resolve(running: running, localOnly: (activeRouteMode ?? selectedMode) == .rule,
+                              selected: !proxyExitId.isEmpty, client: activeExitClient,
+                              online: exitPeer?.online == true, received: receivedFromExit, uptime: uptimeSeconds)
+    }
+
     var currentProxyExitWanIp: String {
-        exitPeer?.wanIp ?? ""
+        exitLinkState == .reachable ? (exitPeer?.wanIp ?? "") : ""
     }
 
     var proxyExitStatusText: String {
         if proxyExitId.isEmpty { return "未开启（直连）" }
+        if (activeRouteMode ?? selectedMode) == .rule || exitLinkState == .inactive {
+            return "\(currentExitName)（未启用）"
+        }
         let vipPart = proxyExitVia.isEmpty ? "" : " (\(proxyExitVia))"
         return "\(currentExitName)\(vipPart)"
     }
@@ -520,23 +551,23 @@ final class AppModel: ObservableObject {
     }
 
     var networkQuality: (text: String, color: Color) {
-        if proxyExitId.isEmpty {
-            return (running ? "直连模式" : "未连接", Palette.textSecondary)
+        switch exitLinkState {
+        case .disconnected: return ("未连接", Palette.textSecondary)
+        case .localOnly: return ("仅内网模式", Palette.textSecondary)
+        case .disabled: return ("直连模式", Palette.textSecondary)
+        case .inactive: return ("出口未启用", Palette.textSecondary)
+        case .unknown: return ("出口状态未知", Palette.textSecondary)
+        case .receiving: return ("出口已有回包", Palette.greenDark)
+        case .connecting: return ("出口探测中…", Palette.textSecondary)
+        case .unconfirmed: return ("尚未确认出口链路", Color(hex: "#B45309"))
+        case .reachable: break
         }
-        if !running {
-            return ("未连接", Palette.textSecondary)
-        }
-        guard let p = exitPeer else {
-            return ("出口探测中…", Palette.textSecondary)
-        }
+        guard let p = exitPeer else { return ("出口状态未知", Palette.textSecondary) }
         if p.transport == "utc_tcp" && p.online { return (p.linkLabel, Palette.blueDark) }
         if p.direct {
             return (p.latencyMs > 0 ? "直连 · \(p.latencyMs)ms" : "直连", Palette.greenDark)
         }
-        if p.online {
-            return (p.linkLabel, Palette.blueDark)
-        }
-        return ("出口离线", Color(hex: "#B45309"))
+        return (p.linkLabel, Palette.blueDark)
     }
 
     var metaDomesticLabel: String {
@@ -545,18 +576,14 @@ final class AppModel: ObservableObject {
     }
 
     func metaProxyIpText() -> (text: String, color: Color) {
-        if proxyExitId.isEmpty {
-            return ("未选择", Palette.textMuted)
+        switch exitLinkState {
+        case .disabled, .inactive, .localOnly: return ("未启用", Palette.textMuted)
+        case .disconnected: return ("未连接", Palette.textMuted)
+        case .connecting, .unconfirmed, .unknown, .receiving: return networkQuality
+        case .reachable:
+            let wan = currentProxyExitWanIp
+            return (wan.isEmpty ? "地址未知 (\(currentExitName))" : "\(wan) (\(currentExitName))", Palette.textPrimary)
         }
-        let exitName = currentExitName
-        if !running {
-            return ("未连接 (\(exitName))", Palette.textMuted)
-        }
-        let wan = currentProxyExitWanIp
-        if !wan.isEmpty {
-            return ("\(wan) (\(exitName))", Palette.textPrimary)
-        }
-        return ("获取中… (\(exitName))", Palette.textSecondary)
     }
 
     var heartbeatText: String {
@@ -650,6 +677,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopTunnel() {
+        clearExitReception()
         reconnecting = false
         running = false
         wasRunning = false
@@ -1298,8 +1326,9 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshProxyPolicy() async {
+        let identity = exitIdentity
         let res = await LocalApiClient.getProxyPolicy()
-        guard res.ok else { return }
+        guard identity == exitIdentity, res.ok else { return }
         guard let eff = res.data?["effective"] as? [String: Any] else {
             proxyExitId = ""
             proxyExitVia = ""
@@ -1308,7 +1337,8 @@ final class AppModel: ObservableObject {
             return
         }
         let policy = (eff["policy"] as? [String: Any]) ?? eff
-        let enabled = (policy["enabled"] as? Bool) ?? false
+        let role = (policy["role"] as? String)?.lowercased()
+        let enabled = policy["enabled"] as? Bool == true && (role == nil || role == "client" || role == "both")
         var exitArr = policy["exits"] as? [[String: Any]]
         if exitArr == nil { exitArr = res.data?["plugin_exits"] as? [[String: Any]] }
         var firstId = ""
