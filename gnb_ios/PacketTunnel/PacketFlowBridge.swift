@@ -94,13 +94,18 @@ final class PacketFlowBridge {
 
             guard active, fd >= 0 else { return }
 
+            // The core temporarily stops draining this socket during rebind.
+            // Never block the NetworkExtension callback on a full queue.
+            var retries = 0
             for packet in packets {
                 guard !packet.isEmpty else { continue }
                 packet.withUnsafeBytes { rawBuf in
                     guard let base = rawBuf.baseAddress else { return }
-                    var retries = 0
-                    while send(fd, base, rawBuf.count, 0) < 0 {
-                        if errno == EINTR { continue }
+                    while send(fd, base, rawBuf.count, MSG_DONTWAIT) < 0 {
+                        if errno == EINTR && retries < 6 {
+                            retries += 1
+                            continue
+                        }
                         if (errno == ENOBUFS || errno == EAGAIN) && retries < 6 {
                             retries += 1
                             usleep(200)

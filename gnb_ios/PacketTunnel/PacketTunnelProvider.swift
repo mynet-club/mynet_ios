@@ -111,7 +111,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                     let rc = confDir.path.withCString { confPath in
                         AppGroupPaths.runDirURL.path.withCString { runPath in
-                            gnb_ios_start(confPath, runPath, gnbTunFd, spec.startupExitID)
+                            spec.startupExits.map { $0.id }.withUnsafeBufferPointer { exits in
+                                gnb_ios_start(confPath, runPath, gnbTunFd, exits.baseAddress, exits.count)
+                            }
                         }
                     }
                     guard rc == 0 else {
@@ -140,7 +142,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                     self.startedAt = Int64(Date().timeIntervalSince1970)
                     self.startPathMonitor()
-                    self.startStatusReporter(generation: generation)
+                    self.startStatusReporter(generation: generation, exits: spec.startupExits)
                     self.appendTunnelLog("started nodeId=\(spec.nodeId) mode=\(spec.routeMode.rawValue) mtu=\(Self.tunnelMTU(spec.mtu))")
                     self.logger.info("OpenGNB started (nodeId=\(spec.nodeId), mode=\(spec.routeMode.rawValue, privacy: .public), ip=\(spec.localIpv4, privacy: .public), configuredMtu=\(spec.mtu), effectiveMtu=\(Self.tunnelMTU(spec.mtu)))")
                     completionHandler(nil)
@@ -164,6 +166,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         logger.info("stopTunnel reason=\(reason.rawValue)")
+        appendTunnelLog("stop reason=\(reason.rawValue)")
         statusTimer?.cancel()
         statusTimer = nil
         // Drain an in-flight reporter before publishing the stopped state.
@@ -253,7 +256,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Status reporter
 
-    private func startStatusReporter(generation: Int64) {
+    private func startStatusReporter(generation: Int64, exits: [StartupExit]) {
         statusTimer?.cancel()
         statusQueue.async { [weak self] in
             self?.lastWrittenStatusData = nil
@@ -268,7 +271,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard let self, self.agentGeneration == generation else { return }
                     self.checkCellularPath()
                 }
-                let status = self.currentStatusPayload(useSharedBuffer: true)
+                var status = self.currentStatusPayload(useSharedBuffer: true)
+                status.defaultExits = exits
                 #if DEBUG
                 self.logger.debug("Tunnel budget remaining=\(os_proc_available_memory() / 1024, privacy: .public) KiB rx=\(status.rxBytes ?? 0, privacy: .public) tx=\(status.txBytes ?? 0, privacy: .public)")
                 #endif
@@ -576,6 +580,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logger.info("rebind begin: stopping gnb_core + refreshing tunnel settings")
 
         gnb_ios_stop()
+        appendTunnelLog("rebind stopped, applying settings")
 
         let settings = buildNetworkSettings(from: spec, region: activeRegion)
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -591,9 +596,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.logger.error("rebind setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
                     self.appendTunnelLog("rebind setTunnelNetworkSettings error: \(error.localizedDescription)")
                 }
+                self.appendTunnelLog("rebind settings returned, starting core")
                 let rc = confDir.path.withCString { confPath in
                     AppGroupPaths.runDirURL.path.withCString { runPath in
-                        gnb_ios_start(confPath, runPath, self.activeTunFd, spec.startupExitID)
+                        spec.startupExits.map { $0.id }.withUnsafeBufferPointer { exits in
+                            gnb_ios_start(confPath, runPath, self.activeTunFd, exits.baseAddress, exits.count)
+                        }
                     }
                 }
                 self.reasserting = false
@@ -603,6 +611,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.logger.info("rebind completed: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
                 self.appendTunnelLog("rebind done: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
+                if rc != 0 {
+                    self.cancelTunnelWithError(NSError(domain: "GnbRebind", code: Int(rc)))
+                    return
+                }
                 if self.pendingRebind {
                     self.pendingRebind = false
                     self.scheduleSocketRebind(delay: 0.6, checkPath: true)

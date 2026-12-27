@@ -44,6 +44,11 @@ void gnb_ios_tune_udp_socket(int fd) {
     if (fd < 0) {
         return;
     }
+    // A disappearing interface must not pin a worker inside UDP I/O
+    // while the extension waits for the old core to stop.
+    const struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     const int desired = 512 * 1024;
     const int fallback = 256 * 1024;
     int sz = desired;
@@ -62,7 +67,7 @@ int gnb_ios_write_packet(int fd, const void *buf, size_t len) {
     int eintr_retries = 0;
     int nobufs_retries = 0;
     for (;;) {
-        ssize_t wlen = write(fd, buf, len);
+        ssize_t wlen = send(fd, buf, len, MSG_DONTWAIT);
         if (wlen >= 0) {
             return wlen;
         }

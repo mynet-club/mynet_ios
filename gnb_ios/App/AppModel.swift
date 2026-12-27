@@ -111,6 +111,7 @@ final class AppModel: ObservableObject {
     // Proxy exit
     private var exitReception = ExitReception()
     @Published private var receivedFromExit = false
+    @Published private var defaultExits: [StartupExit] = []
     @Published private var activeExitClient: Bool?
     @Published private var activeRouteMode: GnbRouteMode?
     @Published var proxyExitId: String = ""
@@ -158,6 +159,7 @@ final class AppModel: ObservableObject {
     private var lastAgentRefreshAt = Date.distantPast
     private var agentRefreshInFlight = false
     private var wasRunning = false
+    private var waitingForCoreSince: TimeInterval?
     private var lastTickRx: UInt64 = 0
     private var lastTickTx: UInt64 = 0
     private var lastSampleAt: TimeInterval = 0
@@ -348,8 +350,16 @@ final class AppModel: ObservableObject {
         let vpnStatus = tunnel.vpnStatus
         let status = GnbStatusStore.readStatus()
         let connected = vpnStatus == .connected
-        let connecting = vpnStatus == .connecting || vpnStatus == .reasserting
         let nowRunning = connected && (status?.running ?? false)
+        // NE may finish reasserting one status sample before the new core is published.
+        let now = ProcessInfo.processInfo.systemUptime
+        if connected && !nowRunning && (wasRunning || reconnecting) && !tunnelError {
+            waitingForCoreSince = waitingForCoreSince ?? now
+        } else {
+            waitingForCoreSince = nil
+        }
+        let connecting = vpnStatus == .connecting || vpnStatus == .reasserting ||
+            waitingForCoreSince.map { now - $0 < 6 } == true
 
         if connecting {
             reconnecting = true
@@ -372,6 +382,7 @@ final class AppModel: ObservableObject {
             }
             let sameNode = s.uuid.map { String($0) == nodeId } == true
             activeRouteMode = sameNode ? s.mode.flatMap(GnbRouteMode.init(rawValue:)) : nil
+            defaultExits = sameNode ? s.defaultExits ?? [] : []
             activeExitClient = sameNode && activeRouteMode != nil && s.proxyEnabled != nil
                 ? (s.proxyEnabled == true ? s.proxyClient : false) : nil
             running = true
@@ -394,6 +405,7 @@ final class AppModel: ObservableObject {
         } else {
             clearExitReception()
             running = false
+            defaultExits = []
             activeExitClient = nil
             activeRouteMode = nil
             if vpnStatus == .disconnected || vpnStatus == .invalid {
@@ -515,11 +527,24 @@ final class AppModel: ObservableObject {
         effectiveCustomDns
     }
 
-    var currentExitName: String { displayNodeName(proxyExitId) }
+    private var availableTier: [StartupExit] {
+        guard running, activeExitClient == true, defaultExits.count > 1,
+              defaultExits.contains(where: { String($0.id) == proxyExitId }) else { return [] }
+        return StartupExit.preferred(defaultExits) { id in
+            peers.contains { $0.id == String(id) && $0.proxyReady }
+        }
+    }
+
+    private var displayedExitId: String {
+        availableTier.first.map { String($0.id) } ?? proxyExitId
+    }
+
+    var currentExitName: String { displayNodeName(displayedExitId) }
 
     var exitPeer: PeerInfo? {
         guard running, !proxyExitId.isEmpty else { return nil }
-        return peers.first { $0.id == proxyExitId }
+        let id = displayedExitId
+        return peers.first { $0.id == id }
     }
 
     private func clearExitReception() {
@@ -541,6 +566,11 @@ final class AppModel: ObservableObject {
         if proxyExitId.isEmpty { return "未开启（直连）" }
         if (activeRouteMode ?? selectedMode) == .rule || exitLinkState == .inactive {
             return "\(currentExitName)（未启用）"
+        }
+        if !availableTier.isEmpty {
+            let address = exitPeer?.ip ?? ""
+            let label = availableTier.count > 1 ? "同优先级候选" : "优先可用"
+            return "\(label) · \(currentExitName)" + (address.isEmpty ? "" : " (\(address))")
         }
         let vipPart = proxyExitVia.isEmpty ? "" : " (\(proxyExitVia))"
         return "\(currentExitName)\(vipPart)"
@@ -1481,7 +1511,7 @@ final class AppModel: ObservableObject {
         s += "\n网关: \(wsText) · 心跳: \(hbText)"
         s += "\n数据面: OpenGNB 1.7.0 Beta（Probe / Proxy / UTC） (embedded libgnb_ios.a + mynet_agent)"
         s += "\n路由模式: \(selectedMode.title) · 出口 DNS: \(effectiveCustomDns)"
-        s += "\n代理出口: \(proxyExitId.isEmpty ? "未开启" : "\(currentExitName) (\(proxyExitVia))")"
+        s += "\n代理出口: \(proxyExitStatusText)"
         s += "\n本机节点: \(nodeId.isEmpty ? "—" : "\(displayNodeName(nodeId)) (\(nodeId)) · \(virtualIp.isEmpty ? "—" : virtualIp)")"
         s += "\n控制面: \(gatewayHost) · 观测 IP: \(observedIp.isEmpty ? "—" : observedIp)"
         s += "\n配置版本: rev \(bundleRevision) · 区域: \(region)"

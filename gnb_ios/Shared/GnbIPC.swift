@@ -10,6 +10,7 @@ struct PeerInfo: Identifiable, Equatable {
     var tx: UInt64
     var lastSeen: UInt64
 
+    var proxyReady = false
     var connectionStatus = ""
     var transport = ""
     var online: Bool { direct || connectionStatus == "relay" }
@@ -47,6 +48,7 @@ struct GnbStatusPayload: Codable {
     var mode: String?
     var proxyEnabled: Bool?
     var proxyClient: Bool?
+    var defaultExits: [StartupExit]?
     var smartDns: Bool?
     // Health belongs to the tunnel while the foreground agent is passive.
     var controlSample: TimeInterval?
@@ -78,6 +80,7 @@ enum GnbStatusStore {
                 rx: UInt64(max(0, (obj["rx"] as? NSNumber)?.int64Value ?? 0)),
                 tx: UInt64(max(0, (obj["tx"] as? NSNumber)?.int64Value ?? 0)),
                 lastSeen: UInt64(max(0, (obj["last_seen"] as? NSNumber)?.int64Value ?? 0)),
+                proxyReady: (obj["proxy_ready"] as? Bool) ?? false,
                 connectionStatus: obj["connection_status"] as? String ?? "",
                 transport: obj["transport"] as? String ?? ""
             )

@@ -12,7 +12,10 @@ final class NEPacketTunnelFlow {
     var count = 0
     var calls = 0
 
-    func readPackets(_ completion: ([Data], [NSNumber]) -> Void) {}
+    var callback: (([Data], [NSNumber]) -> Void)?
+    func readPackets(_ completion: @escaping ([Data], [NSNumber]) -> Void) {
+        callback = completion
+    }
 
     func writePackets(_ data: [Data], withProtocols protocols: [NSNumber]) -> Bool {
         precondition(!data.isEmpty && data.count == protocols.count && data.count <= 32)
@@ -46,6 +49,15 @@ for i in 0...4096 {
     }
 }
 print("Delivered", flow.count, "packets in", flow.calls, "calls")
+// During rebind nobody drains the native end. The callback must still
+// finish, even if the batch exceeds the entire datagram queue.
+let returned = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    flow.callback?(Array(repeating: Data(repeating: 0, count: 1400), count: 2048), [])
+    returned.signal()
+}
+precondition(returned.wait(timeout: .now() + 2) == .success)
+print("PASS bounded writes during rebind")
 bridge.stopSwiftEnd()
 bridge.closeGnbEnd()
 SWIFT

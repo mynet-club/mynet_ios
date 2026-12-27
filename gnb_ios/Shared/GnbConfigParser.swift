@@ -95,6 +95,18 @@ struct GnbRouteEntry: Hashable {
     let subnetMask: String
 }
 
+struct StartupExit: Codable, Equatable {
+    let id: UInt64
+    let order: UInt16
+
+    // This describes the preferred available tier, not a per-flow decision.
+    static func preferred(_ exits: [StartupExit], eligible: (UInt64) -> Bool) -> [StartupExit] {
+        let ready = exits.filter { eligible($0.id) }
+        guard let first = ready.first else { return [] }
+        return ready.filter { $0.order == first.order }
+    }
+}
+
 struct GnbTunSpec {
     let nodeId: UInt64
     let localIpv4: String
@@ -108,7 +120,7 @@ struct GnbTunSpec {
     let disallowedApps: [String]
     let hasDefaultGatewayInRouteConf: Bool
     let hasProxyExitInProxyConf: Bool
-    let startupExitID: UInt64
+    let startupExits: [StartupExit]
     let excludedIPv4Addresses: [String]
 
     var ipv4SubnetMask: String { GnbIPv4.prefixToMask(ipv4PrefixLength) }
@@ -250,7 +262,7 @@ enum GnbConfigParser {
         }
 
         let resolvedMode = modeOverride ?? fileMode
-        let (hasProxyExit, singleExit) = parseProxyExits(confDir.appendingPathComponent("proxy.conf"))
+        let (hasProxyExit, defaults) = parseProxyExits(confDir.appendingPathComponent("proxy.conf"))
         let resolvedDns: [String]
         if !dnsList.isEmpty {
             resolvedDns = dnsList
@@ -287,29 +299,41 @@ enum GnbConfigParser {
             disallowedApps: disallowedApps,
             hasDefaultGatewayInRouteConf: hasDefaultGw,
             hasProxyExitInProxyConf: hasProxyExit,
-            startupExitID: resolvedMode == .rule ? 0 : singleExit,
+            startupExits: resolvedMode == .rule ? [] : defaults,
             excludedIPv4Addresses: excluded
         )
     }
 
-    static func parseProxyExits(_ proxyConf: URL) -> (enabled: Bool, singleExit: UInt64) {
-        guard let text = try? String(contentsOf: proxyConf, encoding: .utf8) else { return (false, 0) }
+    static func parseProxyExits(_ proxyConf: URL) -> (enabled: Bool, defaults: [StartupExit]) {
+        guard let text = try? String(contentsOf: proxyConf, encoding: .utf8) else { return (false, []) }
         var proxyOn = false
-        var exits: [String] = []
+        var hasExit = false
+        var inDefault = true
+        var exits: [StartupExit] = []
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if line.isEmpty { continue }
+            if line.hasPrefix("[") {
+                inDefault = line.lowercased() == "[default]"
+                continue
+            }
             let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard parts.count >= 2 else { continue }
             switch parts[0].lowercased() {
             case "proxy":
                 proxyOn = ["on", "1", "true", "yes"].contains(parts[1].lowercased())
             case "exit":
-                exits.append(parts[1])
+                hasExit = true
+                // Keep destination-specific groups out of the default tier.
+                guard inDefault, exits.count < 8, let id = UInt64(parts[1]), id != 0 else { continue }
+                let order = parts.dropFirst(2).first { $0.hasPrefix("order=") }
+                    .flatMap { UInt16($0.dropFirst(6)) } ?? 0
+                exits.append(StartupExit(id: id, order: order))
             default:
                 break
             }
         }
-        return (proxyOn && !exits.isEmpty, proxyOn && exits.count == 1 ? UInt64(exits[0]) ?? 0 : 0)
+        guard proxyOn else { return (false, []) }
+        var seen = Set<UInt64>()
+        return (hasExit, exits.sorted { $0.order < $1.order }.filter { seen.insert($0.id).inserted })
     }
 }

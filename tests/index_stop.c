@@ -4,6 +4,7 @@
 #include "gnb.h"
 #include "gnb_node.h"
 #include "gnb_ios_link.h"
+#include "gnb_ios_discovery.h"
 
 extern void gnb_ios_index_send(gnb_core_t *, gnb_address_t *, gnb_payload16_t *, uint32_t);
 
@@ -30,6 +31,40 @@ void gnb_send_detect_probe(gnb_core_t *core, uint64_t peer, gnb_address_t *dst,
 }
 
 int main(void) {
+    ios_exit_probe probe = {0};
+    gnb_payload16_t *request = (gnb_payload16_t *)probe.bytes;
+    request->type = GNB_PAYLOAD_TYPE_INDEX;
+    request->sub_type = PAYLOAD_SUB_TYPE_DETECT_ADDR;
+    request->size = htons(sizeof(probe.bytes));
+    detect_addr_frame_t *frame = (detect_addr_frame_t *)request->data;
+    frame->data.src_uuid64 = htonll(12);
+    frame->data.dst_uuid64 = htonll(34);
+    frame->data.src_ts_usec = htonll(5000000);
+    frame->data.arg0 = 'd';
+    assert(ios_ordinary_request(request, 12, 34));
+    assert(ios_probe_fresh(&probe, 7));
+    assert(!ios_probe_fresh(&probe, 4));
+    assert(!ios_probe_fresh(&probe, 11));
+    assert(!ios_ordinary_request(request, 12, 35));
+    assert(!ios_ordinary_request(request, 34, 12));
+    frame->data.arg0 = 'e';
+    assert(!ios_ordinary_request(request, 12, 34));
+    frame->data.arg0 = 'd';
+    request->size = htons(GNB_PAYLOAD16_HEAD_SIZE + GNB_DETECT_169_SIZE);
+    assert(!ios_ordinary_request(request, 12, 34));
+    request = (gnb_payload16_t *)probe.query;
+    request->type = GNB_PAYLOAD_TYPE_INDEX;
+    request->sub_type = PAYLOAD_SUB_TYPE_REQUEST_ADDR;
+    request->size = htons(GNB_PAYLOAD16_HEAD_SIZE + sizeof(request_addr_frame_t));
+    request_addr_frame_t *query = (request_addr_frame_t *)request->data;
+    query->data.arg0 = 'g';
+    query->data.src_uuid64 = htonll(12);
+    query->data.dst_uuid64 = htonll(34);
+    assert(ios_query_target(request, 12) == 34);
+    assert(!ios_query_target(request, 20));
+    request->sub_type = PAYLOAD_SUB_TYPE_PUSH_ADDR;
+    assert(!ios_query_target(request, 12));
+    puts("PASS outgoing discovery scope, freshness, direction and layout");
     static gnb_node_t peer;
     peer.udp_addr_status = GNB_NODE_STATUS_IPV4_STATIC;
     peer.addr4_update_ts_sec = 100;

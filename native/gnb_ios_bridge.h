@@ -14,7 +14,7 @@ extern "C" {
  *
  * Returns 0 on success, negative error code on failure.
  */
-int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, uint64_t startup_exit);
+int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const uint64_t *exit_ids, size_t exit_count);
 
 /*
  * Stops OpenGNB cleanly and releases all workers, sockets, and mmap resources.
