@@ -34,6 +34,8 @@ extern const gnb_ios_packet_ops mynet_ios_dns_ops;
 #include "gnb_address.h"
 #include "gnb_udp.h"
 #include "gnb_proxy.h"
+#include "gnb_utc.h"
+#include "gnb_probe_hooks.h"
 #include "gnb_ios_bridge.h"
 
 extern gnb_conf_t *gnb_argv(int argc, char *argv[]);
@@ -123,6 +125,7 @@ static pthread_t g_loop_thread;
 static volatile int g_running = 0;
 static char g_last_conf_dir[PATH_MAX];
 static char g_last_run_dir[PATH_MAX];
+static uint64_t g_startup_exit;
 static int  g_last_tun_fd = -1;
 
 static void signal_alrm_handler(int signum) {
@@ -163,16 +166,44 @@ void gnb_ios_detect_send(gnb_core_t *core, uint64_t peer, gnb_address_t *address
     }
 }
 
+// Ask the native worker to measure an already discovered exit. Only move
+// the heartbeat deadline. The signed challenge, path and RTT belong to GNB.
+static int request_exit_measurement(gnb_core_t *core, uint64_t id, uint64_t now) {
+    if (!core->utc_policy || !core->local_node || !core->node_worker ||
+        core->conf->lite_mode || !core->conf->direct_forwarding ||
+        id == core->local_node->uuid64 || !gnb_proxy_is_client()) return 0;
+
+    int requested = 0;
+    gnb_path_lock(core->utc_policy);
+    gnb_node_t *peer = GNB_HASH32_UINT64_GET_PTR(core->uuid_node_map, id);
+    if (peer && !(core->local_node->type & GNB_NODE_TYPE_SLIENCE) &&
+        gnb_ios_exit_due(peer, now) &&
+        gnb_utc_action(core, id) == GNB_UTC_NATIVE && gnb_ext_probe_discovery(core, id)) {
+        peer->ping_ts_sec = 0;
+        core->utc_policy->sync_requested = 1;
+        requested = 1;
+    }
+    gnb_path_unlock(core->utc_policy);
+    return requested;
+}
+
 static void *ios_primary_loop(void *arg) {
     gnb_core_t *core = (gnb_core_t *)arg;
-    while (g_running && NULL != core &&
+    unsigned attempts = 0, next = 1;
+    for (unsigned tick = 0; g_running && NULL != core &&
            NULL != core->ctl_block &&
-           GNB_CORE_FLAG_START == core->ctl_block->core_zone->gnb_core_flag) {
+           GNB_CORE_FLAG_START == core->ctl_block->core_zone->gnb_core_flag; ++tick) {
         if (0 == gettimeofday(&core->now_timeval, NULL)) {
             core->now_time_sec  = (uint64_t)core->now_timeval.tv_sec;
             core->now_time_usec = (uint64_t)core->now_timeval.tv_sec * 1000000ULL +
                                   (uint64_t)core->now_timeval.tv_usec;
             core->ctl_block->status_zone->keep_alive_ts_sec = core->now_time_sec;
+        }
+        // Reuse the one-second keepalive loop. No recurring probes after startup.
+        if (g_startup_exit && tick >= next && tick < 30 && attempts < 2 &&
+            request_exit_measurement(core, g_startup_exit, core->now_time_sec)) {
+            ++attempts;
+            next = tick + 6;
         }
         gnb_log_file_open_rotate(core->log, 0);
         for (int i = 0; i < 10 && g_running; i++) {
@@ -182,7 +213,7 @@ static void *ios_primary_loop(void *arg) {
     return NULL;
 }
 
-int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
+int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, uint64_t startup_exit) {
     if (NULL == conf_dir || NULL == run_dir || tun_fd < 0) {
         return -1;
     }
@@ -285,6 +316,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd) {
     g_running = 1;
     snprintf(g_last_conf_dir, sizeof(g_last_conf_dir), "%s", conf_dir);
     snprintf(g_last_run_dir, sizeof(g_last_run_dir), "%s", run_dir);
+    g_startup_exit = startup_exit;
     g_last_tun_fd = tun_fd;
 
     if (0 != pthread_create(&g_loop_thread, NULL, ios_primary_loop, core)) {
@@ -354,11 +386,12 @@ int gnb_ios_rebind_sockets(void) {
     }
     snprintf(conf_dir, sizeof(conf_dir), "%s", g_last_conf_dir);
     snprintf(run_dir, sizeof(run_dir), "%s", g_last_run_dir);
+    uint64_t startup_exit = g_startup_exit;
     tun_fd = g_last_tun_fd;
     pthread_mutex_unlock(&g_state_lock);
 
     gnb_ios_stop();
-    int rc = gnb_ios_start(conf_dir, run_dir, tun_fd);
+    int rc = gnb_ios_start(conf_dir, run_dir, tun_fd, startup_exit);
     return (rc == 0) ? 1 : rc;
 }
 

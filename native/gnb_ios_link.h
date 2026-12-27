@@ -26,3 +26,21 @@ static inline int gnb_ios_relay_active(const gnb_node_t *n, uint64_t now) {
     return (n->last_relay_nodeid && gnb_ios_fresh_rx(n->last_relay_node_ts_sec, now) > direct) ||
            gnb_ios_fresh_rx(n->relay_receive_ts_sec, now) > direct;
 }
+
+// Do not replace an in-flight challenge or start discovery from a static
+// address alone. During startup, a verified incoming DETECT or PING
+// sets PING before we have an echo timestamp. It permits a measurement
+// but does not count as a confirmed direct path.
+static inline int gnb_ios_exit_due(const gnb_node_t *n, uint64_t now) {
+    if ((n->type & GNB_NODE_TYPE_SLIENCE) || (n->node_relay_mode & GNB_NODE_RELAY_FORCE) ||
+        gnb_ios_measured_family(n, now) || gnb_ios_relay_active(n, now) ||
+        now < n->ping_ts_sec || (n->ping_ts_usec && now - n->ping_ts_sec < 3)) return 0;
+    return (((n->udp_addr_status & GNB_NODE_STATUS_IPV4_PING) ||
+             ((n->udp_addr_status & GNB_NODE_STATUS_IPV4_PONG) &&
+              gnb_ios_fresh_rx(n->addr4_update_ts_sec, now))) &&
+            n->udp_sockaddr4.sin_port && n->udp_sockaddr4.sin_addr.s_addr) ||
+           (((n->udp_addr_status & GNB_NODE_STATUS_IPV6_PING) ||
+             ((n->udp_addr_status & GNB_NODE_STATUS_IPV6_PONG) &&
+              gnb_ios_fresh_rx(n->addr6_update_ts_sec, now))) &&
+            n->udp_sockaddr6.sin6_port && !IN6_IS_ADDR_UNSPECIFIED(&n->udp_sockaddr6.sin6_addr));
+}

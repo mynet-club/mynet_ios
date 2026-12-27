@@ -108,6 +108,7 @@ struct GnbTunSpec {
     let disallowedApps: [String]
     let hasDefaultGatewayInRouteConf: Bool
     let hasProxyExitInProxyConf: Bool
+    let startupExitID: UInt64
     let excludedIPv4Addresses: [String]
 
     var ipv4SubnetMask: String { GnbIPv4.prefixToMask(ipv4PrefixLength) }
@@ -249,7 +250,7 @@ enum GnbConfigParser {
         }
 
         let resolvedMode = modeOverride ?? fileMode
-        let hasProxyExit = parseHasProxyExit(confDir.appendingPathComponent("proxy.conf"))
+        let (hasProxyExit, singleExit) = parseProxyExits(confDir.appendingPathComponent("proxy.conf"))
         let resolvedDns: [String]
         if !dnsList.isEmpty {
             resolvedDns = dnsList
@@ -286,14 +287,15 @@ enum GnbConfigParser {
             disallowedApps: disallowedApps,
             hasDefaultGatewayInRouteConf: hasDefaultGw,
             hasProxyExitInProxyConf: hasProxyExit,
+            startupExitID: resolvedMode == .rule ? 0 : singleExit,
             excludedIPv4Addresses: excluded
         )
     }
 
-    static func parseHasProxyExit(_ proxyConf: URL) -> Bool {
-        guard let text = try? String(contentsOf: proxyConf, encoding: .utf8) else { return false }
+    static func parseProxyExits(_ proxyConf: URL) -> (enabled: Bool, singleExit: UInt64) {
+        guard let text = try? String(contentsOf: proxyConf, encoding: .utf8) else { return (false, 0) }
         var proxyOn = false
-        var hasExit = false
+        var exits: [String] = []
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.components(separatedBy: "#").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if line.isEmpty { continue }
@@ -303,11 +305,11 @@ enum GnbConfigParser {
             case "proxy":
                 proxyOn = ["on", "1", "true", "yes"].contains(parts[1].lowercased())
             case "exit":
-                if !parts[1].trimmingCharacters(in: .whitespaces).isEmpty { hasExit = true }
+                exits.append(parts[1])
             default:
                 break
             }
         }
-        return proxyOn && hasExit
+        return (proxyOn && !exits.isEmpty, proxyOn && exits.count == 1 ? UInt64(exits[0]) ?? 0 : 0)
     }
 }

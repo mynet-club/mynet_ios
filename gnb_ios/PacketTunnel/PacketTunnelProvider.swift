@@ -111,7 +111,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                     let rc = confDir.path.withCString { confPath in
                         AppGroupPaths.runDirURL.path.withCString { runPath in
-                            gnb_ios_start(confPath, runPath, gnbTunFd)
+                            gnb_ios_start(confPath, runPath, gnbTunFd, spec.startupExitID)
                         }
                     }
                     guard rc == 0 else {
@@ -593,7 +593,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 let rc = confDir.path.withCString { confPath in
                     AppGroupPaths.runDirURL.path.withCString { runPath in
-                        gnb_ios_start(confPath, runPath, self.activeTunFd)
+                        gnb_ios_start(confPath, runPath, self.activeTunFd, spec.startupExitID)
                     }
                 }
                 self.reasserting = false
