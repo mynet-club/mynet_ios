@@ -179,7 +179,7 @@ jobs:
           chmod +x scripts/build_gnb_ios.sh scripts/build_agent_ios.sh
           make build-lib-ios
           lipo -info dist/ios-arm64/libgnb_ios.a
-          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | head -n 12
+          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 -m 2 LC_BUILD_VERSION || true
 
       - name: Run agent_bridge tests
         working-directory: src/mynet_ios/agent_bridge
