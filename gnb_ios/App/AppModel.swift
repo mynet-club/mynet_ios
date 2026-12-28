@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
 
     // Tunnel runtime
     @Published var running: Bool = false
+    @Published var waitingForReply = false
     @Published var reconnecting: Bool = false
     @Published var connectedSince: Date? = nil
     @Published var lastConnectedBundleRev: Int = 0
@@ -351,6 +352,8 @@ final class AppModel: ObservableObject {
         let status = GnbStatusStore.readStatus()
         let connected = vpnStatus == .connected
         let nowRunning = connected && (status?.running ?? false)
+        let waiting = nowRunning && status?.waitingForReply == true
+        if waitingForReply != waiting { waitingForReply = waiting }
         // NE may finish reasserting one status sample before the new core is published.
         let now = ProcessInfo.processInfo.systemUptime
         if connected && !nowRunning && (wasRunning || reconnecting) && !tunnelError {

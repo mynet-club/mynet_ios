@@ -56,6 +56,7 @@ struct GnbStatusPayload: Codable {
     var controlLastBeat: TimeInterval?
     var controlWS: Bool?
     var controlTimeout: Bool?
+    var waitingForReply: Bool?
 }
 
 enum GnbStatusStore {

@@ -22,6 +22,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
  * so primary_worker's select() wakes up immediately.
  */
 void gnb_ios_stop(void);
+void gnb_ios_stop_for_rebind(void);
 int gnb_ios_utc_healthy(void);
 
 /*

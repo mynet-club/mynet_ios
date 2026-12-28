@@ -277,9 +277,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             userInfo: [NSLocalizedDescriptionKey: "受管连接已失效，请重新连接"]))
                         return
                     }
-                    self.checkCellularPath()
+                    self.checkHandoffPath()
                 }
                 var status = self.currentStatusPayload(useSharedBuffer: true)
+                status.waitingForReply = self.flowBridge?.snapshot().waitingForReply(at: ProcessInfo.processInfo.systemUptime)
                 status.defaultExits = exits
                 #if DEBUG
                 self.logger.debug("Tunnel budget remaining=\(os_proc_available_memory() / 1024, privacy: .public) KiB rx=\(status.rxBytes ?? 0, privacy: .public) tx=\(status.txBytes ?? 0, privacy: .public)")
@@ -480,12 +481,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    private func checkCellularPath() {
+    private func checkHandoffPath() {
         guard !isStopping, !isRebinding, rebindWorkItem == nil,
               let path = pathMonitor?.currentPath, path.status == .satisfied,
-              path.usesInterfaceType(.cellular), !path.usesInterfaceType(.wifi),
+              path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi),
               Self.physicalInterfaceSignature(for: path) == lastPhysicalSignature else { return }
-        if lease.changed(to: Self.cellularIPv4(path)) {
+        if !path.usesInterfaceType(.wifi), lease.changed(to: Self.cellularIPv4(path)) {
             appendTunnelLog("cellular IPv4 changed, refreshing path")
             scheduleSocketRebind(delay: 0.3, checkPath: true)
             return
@@ -493,7 +494,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let bridge = flowBridge,
               recovery?.sample(now: ProcessInfo.processInfo.systemUptime, progress: bridge.snapshot()) == true else { return }
         recovery = nil
-        refreshSockets("unanswered cellular requests")
+        refreshSockets("unanswered handoff requests")
     }
 
     private func refreshSockets(_ reason: String) {
@@ -587,7 +588,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         appendTunnelLog("rebind begin: stopping gnb_core + refreshing tunnel settings")
         logger.info("rebind begin: stopping gnb_core + refreshing tunnel settings")
 
-        gnb_ios_stop()
+        gnb_ios_stop_for_rebind()
         appendTunnelLog("rebind stopped, applying settings")
 
         let settings = buildNetworkSettings(from: spec, region: activeRegion)
@@ -603,6 +604,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if let error {
                     self.logger.error("rebind setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
                     self.appendTunnelLog("rebind setTunnelNetworkSettings error: \(error.localizedDescription)")
+                    self.isRebinding = false
+                    self.cancelTunnelWithError(error)
+                    return
                 }
                 self.appendTunnelLog("rebind settings returned, starting core")
                 let rc = confDir.path.withCString { confPath in
@@ -614,7 +618,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.reasserting = false
                 self.isRebinding = false
-                if error == nil && rc == 0 {
+                if rc == 0 {
                     MynetAgentNetworkRebound(self.agentGeneration)
                 }
                 self.logger.info("rebind completed: settingsOk=\(error == nil) gnb_ios_start=\(rc)")
@@ -626,7 +630,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if self.pendingRebind {
                     self.pendingRebind = false
                     self.scheduleSocketRebind(delay: 0.6, checkPath: true)
-                } else if checkPath, error == nil, rc == 0, let signature,
+                } else if checkPath, let signature,
                           signature == self.lastPhysicalSignature {
                     self.checkReboundPath(signature)
                 }
@@ -639,7 +643,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // 37s. Reopen once, keeping the tunnel and its route settings in place.
     private func checkReboundPath(_ signature: String) {
         pathRecovery?.cancel()
-        if pathMonitor?.currentPath.usesInterfaceType(.cellular) == true, let bridge = flowBridge {
+        if let bridge = flowBridge {
             recovery = CellularRecovery(now: ProcessInfo.processInfo.systemUptime, progress: bridge.snapshot())
         }
         let item = DispatchWorkItem { [weak self] in

@@ -83,6 +83,30 @@ syn[7] = 1
 precondition(!TunnelProgress.expectsReply(syn))
 precondition(!TunnelProgress.expectsReply(Data()))
 
+var tracked = TunnelProgress()
+syn[7] = 0
+syn[19] = 5
+tracked.sent([syn])
+tracked.sent([syn])
+var reply = syn
+reply[20] = 0
+reply[15] = 4
+tracked.received([Data(), reply])
+precondition(tracked.requests == 2 && tracked.deliveries == 0)
+syn[19] = 6
+tracked.sent([syn])
+reply[15] = 5
+tracked.received([reply])
+precondition(tracked.requests == 1 && tracked.deliveries == 0)
+reply[15] = 6
+tracked.received([reply])
+precondition(tracked.deliveries == 1)
+var recent = TunnelProgress()
+for i in 1...3 { recent.sent([syn], now: Double(i)) }
+precondition(recent.waitingForReply(at: 4))
+precondition(!recent.waitingForReply(at: 8))
+recent.received([reply])
+precondition(!recent.waitingForReply(at: 4))
 var progress = TunnelProgress()
 var watch = CellularRecovery(now: 0, progress: progress)
 func sample(_ seconds: Double, send: Bool = true, receive: Bool = false) -> Bool {

@@ -108,6 +108,7 @@ struct ConnectTab: View {
             return ("● 正在重连...", Palette.amber)
         }
         if model.running {
+            if model.waitingForReply { return ("● 目标暂未回包", Palette.amber) }
             return ("● 隧道已连接", Palette.green)
         }
         if model.tunnelError {

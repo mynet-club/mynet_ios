@@ -146,6 +146,8 @@ static void install_signals(void) {
 }
 
 #include "../../mynet_agent/shared/mobilegnb/mobile_exit.h"
+#include "../../mynet_agent/shared/mobilegnb/mobile_handoff.h"
+static mobile_handoff handoff;
 
 static void *ios_primary_loop(void *arg) {
     gnb_core_t *core = (gnb_core_t *)arg;
@@ -274,6 +276,7 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
     core->ctl_block->core_zone->gnb_core_flag = GNB_CORE_FLAG_START;
 
     mobile_exit_begin(exit_ids, exit_count);
+    mobile_restore_hops(&handoff, core);
     gnb_core_start(core);
 
     g_gnb_core = core;
@@ -298,8 +301,9 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
     return 0;
 }
 
-void gnb_ios_stop(void) {
+static void stop_core(int rebind) {
     pthread_mutex_lock(&g_state_lock);
+    handoff.count = 0;
     if (!g_running && NULL == g_gnb_core) {
         pthread_mutex_unlock(&g_state_lock);
         return;
@@ -318,6 +322,7 @@ void gnb_ios_stop(void) {
     pthread_mutex_lock(&g_state_lock);
     if (NULL != core) {
         gnb_core_stop(core);
+        if (rebind) mobile_save_hops(&handoff, core);
         ios_utc_stop();
         gnb_core_release(core);
     }
@@ -326,6 +331,9 @@ void gnb_ios_stop(void) {
     gnb_ios_set_tun_fd(-1);
     pthread_mutex_unlock(&g_state_lock);
 }
+
+void gnb_ios_stop(void) { stop_core(0); }
+void gnb_ios_stop_for_rebind(void) { stop_core(1); }
 
 int gnb_ios_utc_healthy(void) {
     pthread_mutex_lock(&g_state_lock);
@@ -362,7 +370,7 @@ int gnb_ios_rebind_sockets(void) {
     tun_fd = g_last_tun_fd;
     pthread_mutex_unlock(&g_state_lock);
 
-    gnb_ios_stop();
+    gnb_ios_stop_for_rebind();
     int rc = gnb_ios_start(conf_dir, run_dir, tun_fd, exits.ids, exits.count);
     return (rc == 0) ? 1 : rc;
 }

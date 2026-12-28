@@ -87,9 +87,7 @@ final class PacketFlowBridge {
             self.lock.lock()
             let active = self.isRunning
             let fd = self.swiftFd
-            if active && packets.contains(where: TunnelProgress.expectsReply) {
-                self.progress.requests &+= 1
-            }
+            if active { self.progress.sent(packets) }
             self.lock.unlock()
 
             guard active, fd >= 0 else { return }
@@ -163,7 +161,7 @@ final class PacketFlowBridge {
                     autoreleasepool {
                         if self.packetFlow.writePackets(packets, withProtocols: protocols) {
                             self.lock.lock()
-                            self.progress.deliveries &+= 1
+                            self.progress.received(packets)
                             self.lock.unlock()
                         }
                     }
@@ -179,6 +177,36 @@ struct TunnelProgress {
     var requests: UInt64 = 0
     var deliveries: UInt64 = 0
 
+    fileprivate var destination: UInt32?
+
+    private var lastRequest: TimeInterval = 0
+
+    func waitingForReply(at now: TimeInterval) -> Bool {
+        requests >= 3 && now - lastRequest <= 4
+    }
+
+    mutating func sent(_ packets: [Data], now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let packet = packets.first(where: Self.expectsReply) else { return }
+        let target = packet.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self) }
+        if destination != target || now - lastRequest > 4 {
+            destination = target
+            requests = 0
+        }
+        lastRequest = now
+        requests &+= 1
+    }
+
+    mutating func received(_ packets: [Data]) {
+        guard let destination, packets.contains(where: { packet in
+            packet.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+                p.count >= 20 && p[0] >> 4 == 4 &&
+                    p.loadUnaligned(fromByteOffset: 12, as: UInt32.self) == destination
+            }
+        }) else { return }
+        requests = 0
+        deliveries &+= 1
+    }
+
     static func expectsReply(_ packet: Data) -> Bool {
         packet.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
             guard p.count >= 20, p[0] >> 4 == 4, p[6] & 0x1f == 0, p[7] == 0 else { return false }
@@ -190,7 +218,7 @@ struct TunnelProgress {
     }
 }
 
-// Only one additional socket refresh per cellular transition. Require
+// Only one additional socket refresh per physical transition. Require
 // sustained unanswered requests so idle tunnels and UDP uploads stay up.
 struct CellularRecovery {
     private let deadline: TimeInterval
@@ -205,7 +233,7 @@ struct CellularRecovery {
     mutating func sample(now: TimeInterval, progress: TunnelProgress) -> Bool {
         defer { previous = progress }
         guard now <= deadline else { return false }
-        if progress.deliveries != previous.deliveries || progress.requests == previous.requests {
+        if progress.deliveries != previous.deliveries || progress.destination != previous.destination || progress.requests <= previous.requests {
             firstUnanswered = nil
             return false
         }
