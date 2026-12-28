@@ -85,6 +85,14 @@ jobs:
           path: src/mynet_agent
           token: ${{ secrets.MYNET_AGENT_TOKEN || github.token }}
 
+      - name: Checkout mynet_utc
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_utc
+          path: src/mynet_utc
+          token: ${{ secrets.MYNET_UTC_TOKEN || secrets.MYNET_AGENT_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Validate ASC signing secrets
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -154,6 +162,16 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen --version
+
+      - name: Build libutcd.a (iphoneos arm64)
+        working-directory: src/mynet_utc
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/openssl-3.5.10.tar.gz \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          OPENSSL_IOS_TARBALL=/tmp/openssl-3.5.10.tar.gz JOBS="$(sysctl -n hw.ncpu)" \
+            bash scripts/dev/build-ios-utcd.sh iphoneos
+          lipo -info lib/iphoneos/libutcd.a
 
       - name: Build libgnb_ios.a (iphoneos arm64)
         run: |
