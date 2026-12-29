@@ -1,11 +1,11 @@
 {
-  "version": "1.7.1-beta",
-  "build": 27,
-  "agent": "5c9f34382602471459fe3d6f723d79d0006949fc",
-  "utc": "e94fce4dc47925c847ba041a3cc5b84a34342f9f",
+  "version": "1.7.0-beta-rc.1",
+  "build": 28,
+  "agent": "259908eebddc75cea816a3c13338313753299b40",
+  "utc": "b4c45e368f27d1c80f820d9ee81167d85a4382cd",
   "components": {
     "agent": "0.5.0-rc.24",
-    "gnb": "1.7.1-beta",
+    "gnb": "1.7.0-beta-rc.1",
     "gnb_protocol": "1.7.0",
     "utc": "1.3.0-rc.18"
   }

@@ -22,7 +22,7 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 
 ### 选择 GNB 源码
 
-两条工作流从 `release-inputs.json` 读取 Agent、UTC 提交和应用版本。发行使用 `v1.7.1-beta`（应用 1.7.1、构建 27），签名之前须核对版本及构建号均未被占用。更新时同步维护该清单和 `gnb.revision`，使用 `python3 scripts/release_inputs.py` 查看输入。
+两条工作流从 `release-inputs.json` 读取 Agent、UTC 提交和应用版本。发行使用 `v1.7.0-beta-rc.1`（应用 1.7.0、构建 28），签名之前须核对版本及构建号均未被占用。更新时同步维护该清单和 `gnb.revision`，使用 `python3 scripts/release_inputs.py` 查看输入。
 
 默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb_main` 或 `mynet_gnb` 导出锁定的 GNB 源码。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
 
