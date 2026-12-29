@@ -6,6 +6,16 @@ import re
 root = Path(__file__).resolve().parents[1]
 inputs = json.loads((root / "release-inputs.json").read_text())
 inputs["gnb"] = (root / "gnb.revision").read_text().strip()
+# Admission binds this public beta to the audited source and release table.
+if (inputs.get("gnb_scope") != "public-beta" or
+        inputs.get("gnb_checkout") != "6a2e3101b50ce7f81082f67a5e59e7eafb99d4dd" or
+        inputs["gnb"] != "c11b574c173a075c2ac7828d0e30724f925dfc0d" or
+        inputs["version"] != "1.7.0-beta-rc.1" or
+        inputs["components"]["gnb"] != inputs["version"] or
+        inputs["components"]["gnb_protocol"] != "1.7.0"):
+    raise SystemExit("Unapproved GNB public beta inputs")
+
+
 for key in ("agent", "utc", "gnb"):
     if not re.fullmatch("[0-9a-f]{40}", inputs[key]):
         raise SystemExit(f"Invalid {key} revision")
