@@ -311,7 +311,7 @@ jobs:
           RAW_IPA="$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' | head -n 1)"
           test -n "$RAW_IPA" || { echo "✗ 未找到导出的 .ipa 文件" >&2; exit 1; }
 
-          FINAL_NAME="mynet-ios_${VERSION}_arm64.ipa"
+          FINAL_NAME="mynet_ios_arm64_v${VERSION}.ipa"
           cp "$RAW_IPA" "$OUT_DIR/$FINAL_NAME"
           (cd "$OUT_DIR" && shasum -a 256 "$FINAL_NAME" > "${FINAL_NAME}.sha256")
 
