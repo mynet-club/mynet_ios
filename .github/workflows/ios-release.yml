@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   build-and-release-ios:
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, mynet-ios]
     env:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID || 'GZ4LT9W9H9' }}
       EXPORT_METHOD: ${{ github.event.inputs.export_method || vars.IOS_EXPORT_METHOD || 'ad-hoc' }}
@@ -167,8 +167,10 @@ jobs:
         working-directory: src/mynet_utc
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/openssl-3.5.10.tar.gz \
-            https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          if [ ! -f /tmp/openssl-3.5.10.tar.gz ]; then
+            curl -fsSL -o /tmp/openssl-3.5.10.tar.gz \
+              https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          fi
           OPENSSL_IOS_TARBALL=/tmp/openssl-3.5.10.tar.gz JOBS="$(sysctl -n hw.ncpu)" \
             bash scripts/dev/build-ios-utcd.sh iphoneos
           lipo -info lib/iphoneos/libutcd.a
