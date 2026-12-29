@@ -277,7 +277,15 @@ int gnb_ios_start(const char *conf_dir, const char *run_dir, int tun_fd, const u
 
     mobile_exit_begin(exit_ids, exit_count);
     mobile_restore_hops(&handoff, core);
-    gnb_core_start(core);
+    if (gnb_core_start(core) != 0) {
+        /* TUN failed before the workers started. Never publish this core. */
+        core->ctl_block->core_zone->gnb_core_flag = GNB_CORE_FLAG_STOP;
+        ios_utc_stop();
+        gnb_core_release(core);
+        gnb_ios_set_tun_fd(-1);
+        pthread_mutex_unlock(&g_state_lock);
+        return -5;
+    }
 
     g_gnb_core = core;
     g_running = 1;
