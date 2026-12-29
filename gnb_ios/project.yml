@@ -36,6 +36,8 @@ targets:
           - "Info.plist"
           - "*.entitlements"
       - path: Shared
+      - path: ../release-inputs.json
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: club.mynet.gnb

@@ -1512,7 +1512,7 @@ final class AppModel: ObservableObject {
         let hbText = heartbeatOk ? "正常" : (lastError.isEmpty ? "未上报" : "失败")
         var s = "配置目录: \(dir.path)" + (hasNodeConf ? " (✓ node.conf)" : " (✗ 缺 node.conf，请去【设置 → 节点配置 / 帐号配置】认领)")
         s += "\n网关: \(wsText) · 心跳: \(hbText)"
-        s += "\n数据面: OpenGNB 1.7.0 Beta（Probe / Proxy / UTC） (embedded libgnb_ios.a + mynet_agent)"
+        s += "\n\(ReleaseComponents.summary)"
         s += "\n路由模式: \(selectedMode.title) · 出口 DNS: \(effectiveCustomDns)"
         s += "\n代理出口: \(proxyExitStatusText)"
         s += "\n本机节点: \(nodeId.isEmpty ? "—" : "\(displayNodeName(nodeId)) (\(nodeId)) · \(virtualIp.isEmpty ? "—" : virtualIp)")"

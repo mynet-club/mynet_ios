@@ -549,7 +549,7 @@ struct AboutPanel: View {
             VStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 0) {
                     SectionTitle("关于 MyNet")
-                    Text("版本：v\(versionName) (\(buildNumber))\n数据面：OpenGNB 1.7.0 Beta（Probe / Proxy / UTC）\n当前区域：\(model.region == "international" ? "海外 (international)" : "中国大陆 (domestic)")\n智能 DNS：198.18.0.53（国内直连 / 海外走出口）")
+                    Text("版本：v\(versionName) (\(buildNumber))\n\(ReleaseComponents.summary)\n升级方式：内嵌组件随应用更新。请从原安装渠道（如 TestFlight 或 App Store）获取新版。\n当前区域：\(model.region == "international" ? "海外 (international)" : "中国大陆 (domestic)")\n智能 DNS：198.18.0.53（国内直连 / 海外走出口）")
                         .font(.system(size: 13))
                         .foregroundColor(Palette.textBody)
                         .lineSpacing(4)
