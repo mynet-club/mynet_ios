@@ -1,8 +1,8 @@
 {
   "version": "1.7.1-beta",
   "build": 27,
-  "agent": "299922dba72a69236b624cd3457d015d4673449d",
-  "utc": "513787e5c789ad05146720a9d6c29961645a38fa",
+  "agent": "5c9f34382602471459fe3d6f723d79d0006949fc",
+  "utc": "e94fce4dc47925c847ba041a3cc5b84a34342f9f",
   "components": {
     "agent": "0.5.0-rc.24",
     "gnb": "1.7.1-beta",
