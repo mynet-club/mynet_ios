@@ -21,6 +21,9 @@ jobs:
   build-ios:
     runs-on: macos-15
     env:
+      MYNET_GNB_ROOT: ${{ github.workspace }}/src/mynet_gnb
+      MYNET_UTC_ROOT: ${{ github.workspace }}/src/mynet_utc
+      MYNET_EMBED_UTCD: "1"
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
     defaults:
       run:
@@ -34,20 +37,15 @@ jobs:
         with:
           path: src/mynet_ios
 
-      - name: Read pinned GNB revision
-        id: gnb
-        working-directory: src/mynet_ios
-        shell: bash
-        run: |
-          revision=$(cat gnb.revision)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Read immutable native inputs
+        id: inputs
+        run: python3 scripts/release_inputs.py >> "$GITHUB_OUTPUT"
 
       - name: Checkout shared GNB
         uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_gnb
-          ref: ${{ steps.gnb.outputs.revision }}
+          ref: ${{ steps.inputs.outputs.gnb }}
           path: src/mynet_gnb
           token: ${{ secrets.MYNET_GNB_TOKEN || github.token }}
           persist-credentials: false
@@ -56,10 +54,21 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_agent
+          ref: ${{ steps.inputs.outputs.agent }}
           path: src/mynet_agent
           # If mynet_agent is private, set the MYNET_AGENT_TOKEN repo secret to a
           # token with read access to mynet-club/mynet_agent.
           token: ${{ secrets.MYNET_AGENT_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Checkout mynet_utc
+        uses: actions/checkout@v4
+        with:
+          repository: mynet-club/mynet_utc
+          ref: ${{ steps.inputs.outputs.utc }}
+          path: src/mynet_utc
+          token: ${{ secrets.MYNET_UTC_TOKEN || secrets.MYNET_AGENT_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -73,14 +82,26 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
 
       - name: Verify shared core, iOS driver, DNS and index shutdown
-        run: make -C ../mynet_gnb/tests IOS_ROOT="$PWD" check-ios-host
+        run: MYNET_EMBED_UTCD=0 make -C ../mynet_gnb/tests IOS_ROOT="$PWD" check-ios-host
+
+      - name: Build libutcd.a (iphoneos arm64)
+        working-directory: src/mynet_utc
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/openssl-3.5.10.tar.gz ]; then
+            curl -fsSL -o /tmp/openssl-3.5.10.tar.gz \
+              https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          fi
+          OPENSSL_IOS_TARBALL=/tmp/openssl-3.5.10.tar.gz JOBS="$(sysctl -n hw.ncpu)" \
+            bash scripts/dev/build-ios-utcd.sh iphoneos
+          lipo -info lib/iphoneos/libutcd.a
 
       - name: Build libgnb_ios.a with genuine iPhoneOS SDK
         run: |
           chmod +x scripts/build_gnb_ios.sh scripts/build_agent_ios.sh
           make build-lib-ios
           lipo -info dist/ios-arm64/libgnb_ios.a
-          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | head -n 12
+          otool -l dist/ios-arm64/libgnb_ios.a | grep -A 5 LC_BUILD_VERSION | sed -n '1,12p'
 
       - name: Run agent_bridge tests
         working-directory: src/mynet_ios/agent_bridge
@@ -106,6 +127,11 @@ jobs:
       - name: Install XcodeGen & generate gnb_ios.xcodeproj
         run: |
           brew install xcodegen
+          version="${{ steps.inputs.outputs.version }}"
+          for plist in gnb_ios/App/Info.plist gnb_ios/PacketTunnel/Info.plist; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%%-*}" "$plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ steps.inputs.outputs.build }}" "$plist"
+          done
           make generate-xcodeproj
 
       - name: Unsigned iOS build verification (App + PacketTunnel)
@@ -121,6 +147,7 @@ jobs:
             build
 
       - name: Check App Store Connect API signing secrets
+        if: github.event_name == 'workflow_dispatch'
         id: signing_check
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}

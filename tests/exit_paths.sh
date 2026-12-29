@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [[ -z "${MYNET_GNB_ROOT:-}" ]]; then
     revision=$(cat gnb.revision)
-    for tree in ../mynet_gnb_integration ../mynet_gnb; do
+    for tree in ../mynet_gnb_main ../mynet_gnb; do
         if git -C "$tree" cat-file -e "$revision^{commit}" 2>/dev/null; then
             git -C "$tree" archive "$revision" src mynet libs version | tar -xf - -C "$tmp"
             export MYNET_GNB_ROOT="$tmp"

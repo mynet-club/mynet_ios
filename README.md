@@ -22,12 +22,14 @@ MyNet iOS 客户端仓库（`gnb_ios`）：原生 SwiftUI App + Network Extensio
 
 ### 选择 GNB 源码
 
-默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb_integration` 或 `mynet_gnb` 导出锁定的 1.7.0-beta 产品源码。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
+两条工作流从 `release-inputs.json` 读取 Agent、UTC 提交和应用版本。发行使用 `v1.7.1-beta`（应用 1.7.1、构建 27），签名之前须核对版本及构建号均未被占用。更新时同步维护该清单和 `gnb.revision`，使用 `python3 scripts/release_inputs.py` 查看输入。
+
+默认读取 `gnb.revision` 的完整提交号，从同级 `mynet_gnb_main` 或 `mynet_gnb` 导出锁定的 GNB 源码。缺失或版本不符时中止。CI 按同一提交检出共享仓库，私有仓需设置具有只读权限的 `MYNET_GNB_TOKEN`。推送 iOS 分支前先确保 GNB 提交已在远端可读。
 
 ```bash
 make build-lib-ios build-lib-ios-sim
 # 在开发期间可显式选择其他共享工作树
-export MYNET_GNB_ROOT="$(cd ../mynet_gnb_integration && pwd)"
+export MYNET_GNB_ROOT="$(cd ../mynet_gnb_main && pwd)"
 make -C "$MYNET_GNB_ROOT/tests" IOS_ROOT="$PWD" check-ios-host
 ```
 
@@ -73,7 +75,7 @@ make build-lib-ios build-agent-ios
 
 ### CI
 
-GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml)）会编译 `libgnb_ios.a`、运行 `agent_bridge` 的 `go test`、交叉编译 `libmynet_agent.a`，再做 App + PacketTunnel 的无签名编译验证；配置 ASC Secrets 后会继续自动签名导出 IPA。由于 `agent_bridge/go.mod` 以 `../../mynet_agent` 引用同级仓库，CI 将 `mynet_ios` 与 `mynet_agent` 分别 checkout 到 `src/mynet_ios`、`src/mynet_agent`；若 `mynet_agent` 为私有仓库，需在仓库 Secrets 中配置可读取它的 `MYNET_AGENT_TOKEN`。
+GitHub Actions（[`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml)）会编译 `libgnb_ios.a`、运行 `agent_bridge` 的 `go test`、交叉编译 `libmynet_agent.a`，再做 App + PacketTunnel 的无签名编译验证；只有手动触发且配置 ASC Secrets 后才会继续签名导出 IPA。由于 `agent_bridge/go.mod` 以 `../../mynet_agent` 引用同级仓库，CI 将 `mynet_ios` 与 `mynet_agent` 分别 checkout 到 `src/mynet_ios`、`src/mynet_agent`；若 `mynet_agent` 为私有仓库，需在仓库 Secrets 中配置可读取它的 `MYNET_AGENT_TOKEN`。
 
 ## 真机上机前检查清单
 

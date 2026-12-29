@@ -27,7 +27,7 @@ on:
           - development
           - app-store-connect
       version:
-        description: "手动触发时的版本号（留空则使用当前 ref/run_number）"
+        description: "手动触发时的版本号（留空则使用发行清单）"
         required: false
         default: ""
       publish_release:
@@ -47,6 +47,9 @@ jobs:
   build-and-release-ios:
     runs-on: [self-hosted, macOS, ARM64, mynet-ios]
     env:
+      MYNET_GNB_ROOT: ${{ github.workspace }}/src/mynet_gnb
+      MYNET_UTC_ROOT: ${{ github.workspace }}/src/mynet_utc
+      MYNET_EMBED_UTCD: "1"
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID || 'GZ4LT9W9H9' }}
       EXPORT_METHOD: ${{ github.event.inputs.export_method || vars.IOS_EXPORT_METHOD || 'ad-hoc' }}
     defaults:
@@ -60,20 +63,15 @@ jobs:
         with:
           path: src/mynet_ios
 
-      - name: Read pinned GNB revision
-        id: gnb
-        working-directory: src/mynet_ios
-        shell: bash
-        run: |
-          revision=$(cat gnb.revision)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Read immutable native inputs
+        id: inputs
+        run: python3 scripts/release_inputs.py >> "$GITHUB_OUTPUT"
 
       - name: Checkout shared GNB
         uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_gnb
-          ref: ${{ steps.gnb.outputs.revision }}
+          ref: ${{ steps.inputs.outputs.gnb }}
           path: src/mynet_gnb
           token: ${{ secrets.MYNET_GNB_TOKEN || github.token }}
           persist-credentials: false
@@ -82,13 +80,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_agent
+          ref: ${{ steps.inputs.outputs.agent }}
           path: src/mynet_agent
           token: ${{ secrets.MYNET_AGENT_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Checkout mynet_utc
         uses: actions/checkout@v4
         with:
           repository: mynet-club/mynet_utc
+          ref: ${{ steps.inputs.outputs.utc }}
           path: src/mynet_utc
           token: ${{ secrets.MYNET_UTC_TOKEN || secrets.MYNET_AGENT_TOKEN || github.token }}
           persist-credentials: false
@@ -112,6 +113,8 @@ jobs:
       - name: Resolve version and release metadata
         id: meta
         env:
+          LOCKED_VERSION: ${{ steps.inputs.outputs.version }}
+          LOCKED_BUILD: ${{ steps.inputs.outputs.build }}
           INPUT_VER: ${{ github.event.inputs.version }}
           INPUT_PUB: ${{ github.event.inputs.publish_release }}
         run: |
@@ -121,17 +124,14 @@ jobs:
             VERSION="${TAG_NAME#v}"
             SHOULD_RELEASE="true"
           else
-            RAW="${INPUT_VER:-0.0.0-dev.${GITHUB_RUN_NUMBER}}"
+            RAW="${INPUT_VER:-v${LOCKED_VERSION}}"
             TAG_NAME="${RAW}"
             VERSION="${RAW#v}"
             SHOULD_RELEASE="${INPUT_PUB:-false}"
           fi
 
-          # CFBundleShortVersionString 仅保留主版本号 x.y.z（去掉 -rc.1 等后缀以满足 Xcode 校验）
+          [[ "$VERSION" == "$LOCKED_VERSION" ]] || { echo "Version differs from release-inputs.json" >&2; exit 1; }
           SHORT_VERSION="${VERSION%%-*}"
-          if ! echo "$SHORT_VERSION" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
-            SHORT_VERSION="0.1.0"
-          fi
 
           IS_PRERELEASE="false"
           case "$VERSION" in
@@ -142,12 +142,12 @@ jobs:
             echo "tag_name=${TAG_NAME}"
             echo "version=${VERSION}"
             echo "short_version=${SHORT_VERSION}"
-            echo "build_number=${GITHUB_RUN_NUMBER}"
+            echo "build_number=${LOCKED_BUILD}"
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "should_release=${SHOULD_RELEASE}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "▸ tag=${TAG_NAME} version=${VERSION} short_version=${SHORT_VERSION} build=${GITHUB_RUN_NUMBER} export_method=${EXPORT_METHOD} release=${SHOULD_RELEASE}"
+          echo "▸ tag=${TAG_NAME} version=${VERSION} short_version=${SHORT_VERSION} build=${LOCKED_BUILD} export_method=${EXPORT_METHOD} release=${SHOULD_RELEASE}"
 
       - name: Set up Go
         uses: actions/setup-go@v5

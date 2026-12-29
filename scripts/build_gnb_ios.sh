@@ -8,7 +8,7 @@ if [[ -z "${MYNET_GNB_ROOT+x}" ]]; then
   revision=$(cat "$ROOT_DIR/gnb.revision")
   [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 1
   GNB_DIR=""
-  for tree in "$ROOT_DIR/../mynet_gnb_integration" "$ROOT_DIR/../mynet_gnb"; do
+  for tree in "$ROOT_DIR/../mynet_gnb_main" "$ROOT_DIR/../mynet_gnb"; do
     if git -C "$tree" cat-file -e "$revision^{commit}" 2>/dev/null; then
       GNB_DIR=$(mktemp -d)
       trap 'rm -rf "$GNB_DIR"' EXIT
