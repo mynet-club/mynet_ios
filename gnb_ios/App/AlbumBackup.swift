@@ -490,7 +490,31 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     else { return nil }
     return (pin, approval, end)
   }
+  private var todayRetry: Task<Void, Never>?
+  private func retryTodayWhenConnected() {
+    guard let approval = todayApproval, !running, !manualPause else { return }
+    todayRetry?.cancel()
+    todayRetry = Task { @MainActor in
+      do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+      guard let current = todayApproval, current.approval == approval.approval,
+        !running, !manualPause, UIApplication.shared.applicationState == .active
+      else { return }
+      todayRetry = nil
+      if Date() >= current.end {
+        disarmToday()
+        message = "今日备份已到期"
+        return
+      }
+      guard policy.allows(monitor.currentPath) else {
+        retryTodayWhenConnected()
+        return
+      }
+      _ = await run()
+    }
+  }
   private func disarmToday() {
+    todayRetry?.cancel()
+    todayRetry = nil
     UserDefaults.standard.removeObject(forKey: todayKey)
     if !enabled { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskID) }
   }
@@ -654,14 +678,23 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
   }
   func launch(_ action: @escaping @MainActor () async throws -> Bool) async -> Bool {
     guard !running else { return false }
+    todayRetry?.cancel()
+    todayRetry = nil
     manualPause = false
     running = true
     let t = Task { @MainActor in
       do { return try await action() } catch AlbumError.network {
         message = "等待非计费 Wi-Fi 或充电"
-      } catch AlbumError.space { message = "空间不足，请释放空间后继续" } catch AlbumError.permission {
+      } catch AlbumError.space {
+        disarmToday()
+        message = "空间不足，请释放空间后继续"
+      } catch AlbumError.permission {
+        disarmToday()
         message = "访问范围或照片版本改变，请重新选择"
-      } catch AlbumError.changed { message = "设备或账号改变，已暂停" } catch {
+      } catch AlbumError.changed {
+        disarmToday()
+        message = "设备或账号改变，已暂停"
+      } catch {
         message = Task.isCancelled ? "已暂停，可从当前项目继续" : "等待接收设备上线，请确认连接及配对"
       }
       return false
@@ -690,6 +723,9 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     }
     running = false
     work = nil
+    if !ok && todayApproval != nil && !manualPause {
+      retryTodayWhenConnected()
+    }
     return ok
   }
   func process(_ batch: AlbumJob, _ d: Destination) async throws -> Bool {
