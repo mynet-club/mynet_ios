@@ -23,7 +23,7 @@
     XCUIElement *denied = [self button:@"前往系统设置" app:app];
     XCUIElement *ask = [self button:@"允许访问" app:app];
     XCUIElement *browse = [self button:@"浏览已授权照片" app:app];
-    XCTAssertTrue([[self button:@"配对与接收设置" app:app] waitForExistenceWithTimeout:5]);
+    XCTAssertTrue([[self button:@"接收设备" app:app] waitForExistenceWithTimeout:5]);
     if (denied.exists || ask.exists) {
         NSLog(@"ALBUM_PERMISSION_%@",denied.exists ? @"DENIED" : @"UNREQUESTED");
         XCTAssertFalse([self button:@"开始备份" app:app].exists);
@@ -32,6 +32,11 @@
     for (int i=0; i<4 && (!browse.exists || !browse.hittable); i++) [app swipeUp];
     XCTAssertTrue([browse waitForExistenceWithTimeout:3]);
     [browse tap];
+    XCUIElement *search = [self button:@"智能筛选" app:app];
+    for (int i=0; i<4 && (!search.exists || !search.hittable); i++) [app swipeUp];
+    XCTAssertTrue(search.hittable);
+    XCTAssertFalse([self button:@"解析条件" app:app].exists);
+    [search tap];
     XCUIElement *recent = [self button:@"近7天" app:app];
     for (int i=0; i<6 && (!recent.exists || !recent.hittable); i++) [app swipeUp];
     XCTAssertTrue(recent.hittable);

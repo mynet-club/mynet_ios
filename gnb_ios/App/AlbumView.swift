@@ -141,93 +141,258 @@ struct AlbumHome: View {
         && item.matches(filter, known: known)
     }
   }
-  var body: some View {
-    List {
-      Section("备份到") {
-        Label(name, systemImage: "desktopcomputer")
-        if !b.wifiReady { Text("等待非计费 Wi-Fi，蜂窝和低数据模式下暂停。") }
-        if !b.management.isEmpty {
-          Text(b.management == "online" ? "管理在线" : "管理状态 · " + b.management).font(.caption)
-        }
-        if b.checking { ProgressView("正在核对接收端") }
-        if let free = b.free {
-          Text("接收端可用 " + albumBytes(free) + " · 接收的照片")
-        } else {
-          Text("待核对 · 请连接组网并打开 Mac 快传").foregroundColor(.secondary)
-        }
-        NavigationLink("添加或切换接收设备") { AlbumPair() }.disabled(b.running || b.job != nil)
-        Button("配对与接收设置") { panel = true }
-        if let d = b.dest {
-          DisclosureGroup("设备详情") {
-            Text("节点 " + d.node)
-            Text(d.cert).font(.caption)
-          }
-        }
+  var scenes: some View {
+    Section("画面内容 · 本机识别") {
+      Picker("场景", selection: $scene) {
+        ForEach(AlbumScene.allCases, id: \.self) { Text($0.rawValue) }
+      }.onChange(of: scene) { _ in stopScenes() }
+      if sceneWork == nil {
+        Button("识别当前范围的本机缩略图") { classify() }.disabled(
+          b.scanning || b.items.isEmpty || filter.uncertain)
       }
-      Section {
-        Text(b.message)
-        if !b.throughput.isEmpty { Text(b.throughput).font(.caption) }
-        if let job = b.job {
-          if let end = job.policy.stopAt {
-            Text(Date() < end ? "仅今天 · Wi-Fi 续传至午夜" : "已过期，取消剩余任务可重新选择")
+      if sceneIDs != nil {
+        Text(sceneMessage)
+        if !unsure.isEmpty {
+          Button("仅复核低置信度 · \(unsure.count) 项") {
+            sceneIDs = unsure
+            unsure = []
           }
-          ProgressView(
-            value: Double(job.total - job.items.count - job.failed.count),
-            total: Double(max(1, job.total)))
-          if b.running {
-            Button("暂停") { b.pause() }
+        }
+        Button("停止并清除场景限制") { stopScenes() }
+      }
+    }
+  }
+  func previewPage(_ item: AlbumItem) -> some View {
+    NavigationView {
+      AlbumTile(item: item, large: true).navigationTitle(day(item)).toolbar {
+        if let lat = item.lat, let lon = item.lon {
+          Button("找附近照片") {
+            previous = filter
+            filter = AlbumQuery(nearby: .init(latitude: lat, longitude: lon))
+            mode = 0
+            stopScenes()
+            details = true
+            preview = nil
+          }
+        }
+        Button("完成") { preview = nil }
+      }
+    }
+  }
+  enum Page: String, Identifiable {
+    case destination = "接收设备"
+    case choose = "选择照片"
+    case search = "智能筛选"
+    case history = "备份记录"
+    case settings = "更多设置"
+    var id: String { rawValue }
+  }
+  @State private var page: Page?
+  @State private var cancelJob = false
+
+  func row(_ destination: Page, _ image: String, _ tint: Color) -> some View {
+    Button {
+      if destination == .choose { showingGrid = true }
+      page = destination
+    } label: {
+      HStack(spacing: 12) {
+        Image(systemName: image).foregroundColor(.white).frame(width: 29, height: 29)
+          .background(tint, in: RoundedRectangle(cornerRadius: 7))
+        Text(destination.rawValue).foregroundColor(.primary)
+        Spacer()
+        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundColor(.secondary)
+      }.padding(.vertical, 3).contentShape(Rectangle())
+    }
+    .accessibilityLabel(destination.rawValue)
+  }
+
+  var receiver: some View {
+    Button {
+      page = .destination
+    } label: {
+      HStack(spacing: 14) {
+        Image(systemName: "laptopcomputer").font(.title2).foregroundColor(.blue)
+          .frame(width: 48, height: 48).background(Color.blue.opacity(0.1), in: Circle())
+        VStack(alignment: .leading, spacing: 5) {
+          Text(b.dest == nil ? "选择接收设备" : name).font(.headline).foregroundColor(.primary)
+          if let free = b.free, b.wifiReady {
+            Text("可用 " + albumBytes(free)).font(.subheadline).foregroundColor(.secondary)
           } else {
-            Button(job.items.isEmpty ? "仅重试失败项" : "继续") { Task { await b.start([], resume: true) } }
+            Text(
+              !b.wifiReady
+                ? "等待 Wi-Fi" : b.checking ? "正在连接…" : b.dest == nil ? "连接自己的 Mac" : "点此重新连接"
+            ).font(.subheadline).foregroundColor(.secondary)
           }
-          Button("取消任务", role: .destructive) { Task { await b.cancel() } }
-          Text("暂停或取消保留已提交文件，当前资源可能完成。").font(.caption)
         }
-        DisclosureGroup("备份记录") {
-          if b.history.isEmpty { Text("暂无记录") }
-          ForEach(b.history.indices, id: \.self) { Text(b.history[$0]) }
+        Spacer()
+        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundColor(.secondary)
+      }.padding(.vertical, 6)
+    }
+    .accessibilityLabel("接收设备，" + name)
+  }
+
+  var progressCard: some View {
+    let photosOnly = !b.enabled && b.activeCollection == nil
+    let total = b.job?.total ?? b.items.lazy.filter { !photosOnly || !$0.video }.count
+    let done =
+      b.job.map { $0.total - $0.items.count - $0.failed.count }
+      ?? b.items.lazy.filter { (!photosOnly || !$0.video) && b.known($0) }.count
+    let remaining = max(0, total - done)
+    return VStack(alignment: .leading, spacing: 16) {
+      HStack(alignment: .center, spacing: 22) {
+        ZStack {
+          Circle().stroke(Color.blue.opacity(0.12), lineWidth: 8)
+          Circle().trim(from: 0, to: CGFloat(done) / CGFloat(max(1, total)))
+            .stroke(Color.blue, style: StrokeStyle(lineWidth: 8, lineCap: .round)).rotationEffect(
+              .degrees(-90))
+          Text("\(100*done/max(1,total))%").font(.headline.monospacedDigit()).minimumScaleFactor(
+            0.6)
+        }.frame(width: 78, height: 78).accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 6) {
+          Text("已备份  \(done) 项").font(.headline.monospacedDigit())
+          Text("剩余  \(remaining) 项").foregroundColor(.secondary).monospacedDigit()
         }
-      }
-      permission
-      if b.access && b.opened && !b.enabled && b.job == nil && b.activeCollection == nil {
-        Section("仅今天 · 所有已授权照片") {
-          Text("包含实况配对视频，排除独立视频和隐藏项目。不下载 iCloud 原件。仅非计费 Wi-Fi，午夜停止。")
-          Button("今天备份全部已授权照片") {
+      }.padding(.vertical, 4)
+      if let job = b.job {
+        Text(b.message).font(.subheadline).foregroundColor(.secondary)
+        if !b.wifiReady { Text("等待非计费 Wi-Fi").foregroundColor(.secondary) }
+        if !b.throughput.isEmpty { Text(b.throughput).font(.caption) }
+        if let end = job.policy.stopAt {
+          Text(Date() < end ? "仅今天 · 午夜停止" : "本次授权已结束").font(.footnote)
+        }
+        Button {
+          if b.running { b.pause() } else { Task { await b.start([], resume: true) } }
+        } label: {
+          Text(b.running ? "暂停备份" : job.items.isEmpty ? "仅重试失败项" : "继续备份").frame(
+            maxWidth: .infinity
+          ).padding(.vertical, 6)
+        }.buttonStyle(.borderedProminent).disabled(
+          !b.running && (!job.policy.active() || !b.wifiReady || !b.access))
+        Button("取消剩余任务", role: .destructive) { cancelJob = true }.buttonStyle(.borderless)
+      } else if b.scanning || b.checking {
+        ProgressView(b.scanning ? "正在整理照片…" : "正在核对已备份项目…")
+      } else if total == 0 {
+        Text("当前没有可备份的项目").foregroundColor(.secondary)
+      } else if remaining == 0 {
+        Label("已全部备份", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+      } else {
+        if !b.enabled && b.activeCollection == nil {
+          Button {
             guard let end = AlbumPolicy.todayEnd() else { return }
             todayEnd = end
             todayPhotos = b.items.filter { !$0.video && !b.known($0) }
             target = b.pin
             todayConfirm = true
-          }.disabled(
-            !b.wifiReady || b.scanning || b.checking || b.running || b.free == nil
-              || b.items.isEmpty)
+          } label: {
+            Text("立即备份照片").frame(maxWidth: .infinity).padding(.vertical, 6)
+          }
+          .buttonStyle(.borderedProminent)
+          .disabled(
+            !b.wifiReady || b.running || b.free == nil
+              || !b.items.contains { !$0.video && !b.known($0) })
+          Text("仅今天 · 不含独立视频 · 午夜停止").font(.footnote).foregroundColor(.secondary)
+        } else {
+          Button("预览剩余项目") { review(matches.filter { !b.known($0) && !excluded.contains($0.id) }) }
+            .buttonStyle(.borderedProminent).disabled(b.running || filter.uncertain)
         }
       }
-      if b.enabled && !b.opened { Button("关闭自动备份") { b.disable() } }
-      if b.access && b.opened {
-        summary
-        filters
-        Section("画面内容 · 本机识别") {
-          Picker("场景", selection: $scene) {
-            ForEach(AlbumScene.allCases, id: \.self) { Text($0.rawValue) }
-          }.onChange(of: scene) { _ in stopScenes() }
-          if sceneWork == nil {
-            Button("识别当前范围的本机缩略图") { classify() }.disabled(
-              b.scanning || b.items.isEmpty || filter.uncertain)
-          }
-          if sceneIDs != nil {
-            Text(sceneMessage)
-            if !unsure.isEmpty {
-              Button("仅复核低置信度 · \(unsure.count) 项") {
-                sceneIDs = unsure
-                unsure = []
+    }.padding(.vertical, 8)
+  }
+
+  var body: some View {
+    List {
+      Section { receiver }
+      if b.job != nil || (b.access && b.opened) {
+        Section { progressCard }
+        if !b.access { permission }
+      } else {
+        permission
+        if !b.history.isEmpty { Text(b.history[0]).font(.subheadline).foregroundColor(.secondary) }
+      }
+      Section {
+        if b.enabled || (b.opened && b.access && b.job == nil) {
+          Toggle(
+            "自动备份",
+            isOn: Binding(
+              get: { b.enabled },
+              set: { value in
+                if value {
+                  target = b.pin
+                  autoConfirm = true
+                } else {
+                  b.disable()
+                }
+              })
+          ).disabled(
+            !b.enabled
+              && (b.free == nil || !b.wifiReady || b.running || b.checking || b.scanning
+                || sceneIDs != nil || mode != 0 || filter.uncertain || matches.isEmpty)
+          )
+        }
+        Label("仅 Wi-Fi 备份", systemImage: "wifi").foregroundColor(.secondary)
+      }
+      Section {
+        if b.access && b.opened {
+          row(.choose, "photo.on.rectangle", .blue)
+          row(.search, "sparkles", .indigo)
+        }
+        row(.history, "clock", .orange)
+        row(.settings, "gearshape.fill", .gray)
+      }
+    }
+    .sheet(item: $page) { destination in
+      NavigationView {
+        List {
+          switch destination {
+          case .destination:
+            Section {
+              Text(name).font(.headline)
+              if !b.management.isEmpty { Text(b.management == "online" ? "管理在线" : b.management) }
+              if let free = b.free { Text("接收端可用 " + albumBytes(free)) }
+              Button("重新核对") { b.reload() }.disabled(b.running || b.checking)
+              NavigationLink("添加或切换接收设备") { AlbumPair() }.disabled(b.running || b.job != nil)
+              Button("配对与接收设置") { panel = true }
+              if let d = b.dest {
+                DisclosureGroup("设备详情") {
+                  Text("节点 " + d.node)
+                  Text(d.cert).font(.caption)
+                }
               }
             }
-            Button("停止并清除场景限制") { stopScenes() }
+          case .choose:
+            if b.access && b.opened { grid }
+          case .search:
+            if b.access && b.opened {
+              filters
+              scenes
+              grid
+            }
+          case .history:
+            if b.history.isEmpty { Text("暂无记录") }
+            ForEach(b.history.indices, id: \.self) { Text(b.history[$0]) }
+          case .settings:
+            if b.auth == .limited || !b.access || !b.opened { permission }
+            if b.access && b.opened {
+              strategy
+              summary
+            } else {
+              Text("在首页授权并浏览照片后，可调整备份选项。")
+            }
           }
-        }
-        grid
-        strategy
-      }
+        }.navigationTitle(destination.rawValue)
+          .toolbar { Button("完成") { page = nil } }
+          .sheet(isPresented: $panel, onDismiss: { b.reload() }) {
+            NavigationView {
+              TransferPanel().navigationTitle("设备配对").toolbar { Button("完成") { panel = false } }
+            }
+          }
+          .sheet(item: $preview) { item in previewPage(item) }
+          .sheet(isPresented: $confirm) { confirmation }
+      }.navigationViewStyle(.stack)
+    }
+    .confirmationDialog("停止本次任务？已完成的备份会保留。", isPresented: $cancelJob, titleVisibility: .visible) {
+      Button("取消剩余任务", role: .destructive) { Task { await b.cancel() } }
+      Button("返回", role: .cancel) {}
     }
     .onAppear { b.reload() }
     .onDisappear {
@@ -235,6 +400,7 @@ struct AlbumHome: View {
       b.forgetView()
     }
     .onChange(of: b.auth) { _ in
+      page = nil
       inspecting?.cancel()
       stopScenes()
       confirm = false
@@ -249,33 +415,15 @@ struct AlbumHome: View {
       previous = AlbumQuery()
     }
     .onChange(of: model.exitIdentity) { _ in
-      b.pause()
+      if b.job?.policy.stopAt != nil || b.job == nil {
+        b.work?.cancel()
+      } else {
+        b.pause()
+      }
       b.forgetView()
       batch = []
       confirm = false
       b.reload()
-    }
-    .sheet(isPresented: $panel, onDismiss: { b.reload() }) {
-      NavigationView {
-        TransferPanel().navigationTitle("设备配对").toolbar { Button("完成") { panel = false } }
-      }
-    }
-    .sheet(item: $preview) { item in
-      NavigationView {
-        AlbumTile(item: item, large: true).navigationTitle(day(item)).toolbar {
-          if let lat = item.lat, let lon = item.lon {
-            Button("找附近照片") {
-              previous = filter
-              filter = AlbumQuery(nearby: .init(latitude: lat, longitude: lon))
-              mode = 0
-              stopScenes()
-              details = true
-              preview = nil
-            }
-          }
-          Button("完成") { preview = nil }
-        }
-      }
     }
     .sheet(isPresented: $confirm) { confirmation }
     .alert("今天备份 \(todayPhotos.count) 项？", isPresented: $todayConfirm) {
@@ -548,17 +696,6 @@ struct AlbumHome: View {
         Toggle("允许下载 iCloud 原件", isOn: $b.policy.cloud)
         Text("下载会占用流量与本机空间。低数据模式下暂停。").font(.caption)
       }.disabled(b.enabled || b.running)
-      if b.enabled {
-        Button("关闭自动备份") { b.disable() }
-      } else {
-        Button("按当前条件开启自动备份") {
-          target = b.pin
-          autoConfirm = true
-        }.disabled(
-          !b.wifiReady || sceneIDs != nil || b.checking || b.free == nil || filter.uncertain
-            || b.scanning
-            || matches.isEmpty || mode != 0 || b.job != nil)
-      }
       Text("自动备份由系统择机执行，不保证锁屏持续运行。").font(.footnote)
     }
   }
