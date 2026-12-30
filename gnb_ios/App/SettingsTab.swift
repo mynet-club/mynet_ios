@@ -1,7 +1,9 @@
 import SwiftUI
+import WebKit
 
 struct SettingsTab: View {
     @ObservedObject var model: AppModel
+    @State private var showTransfer = false
 
     var body: some View {
         ZStack {
@@ -9,6 +11,12 @@ struct SettingsTab: View {
                 detailView(sub)
             } else {
                 menuView
+                    .sheet(isPresented: $showTransfer) {
+                        NavigationView {
+                            TransferPanel().navigationTitle("MyNet").navigationBarTitleDisplayMode(.inline)
+                                .toolbar { Button("完成") { showTransfer = false } }
+                        }
+                    }
             }
         }
     }
@@ -52,6 +60,8 @@ struct SettingsTab: View {
         ScrollView {
             VStack(spacing: 12) {
                 VStack(spacing: 0) {
+                    SettingsMenuRow(title: "文件快传与相册备份", subtitle: "好友收发 · 备份所选照片和视频") { showTransfer = true }
+                    DividerLine()
                     SettingsMenuRow(title: "帐号配置", subtitle: authSummary) { model.switchSettingsSubTab(0) }
                     DividerLine()
                     SettingsMenuRow(title: "节点配置", subtitle: bindSummary) { model.switchSettingsSubTab(1) }
@@ -122,4 +132,15 @@ struct SettingsTab: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+}
+
+private struct TransferPanel: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        let view = WKWebView()
+        if let url = URL(string: LocalApiClient.baseURL + "/api/v1/xfer/open") {
+            view.load(URLRequest(url: url))
+        }
+        return view
+    }
+    func updateUIView(_ view: WKWebView, context: Context) {}
 }
