@@ -79,7 +79,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: club.mynet.gnb.tunnel
         INFOPLIST_FILE: PacketTunnel/Info.plist
-        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        MYNET_TUNNEL_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        CODE_SIGN_ENTITLEMENTS: "$(MYNET_TUNNEL_ENTITLEMENTS)"
         SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/PacketTunnel-Bridging-Header.h
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../native"

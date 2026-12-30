@@ -2,16 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NSPhotoLibraryUsageDescription</key>
-    <string>在本机筛选你允许访问的照片和视频，仅备份到你确认的同账号设备。</string>
-    <key>UIBackgroundModes</key>
-    <array><string>processing</string></array>
-    <key>BGTaskSchedulerPermittedIdentifiers</key>
-    <array><string>club.mynet.gnb.album</string></array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>club.mynet.gnb.album</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
-	<key>NSCameraUsageDescription</key>
-	<string>用于扫描 MyNet 配对二维码完成设备绑定</string>
 	<key>CFBundleDisplayName</key>
 	<string>MyNet</string>
 	<key>CFBundleExecutable</key>
@@ -25,12 +21,22 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>1.7.0</string>
 	<key>CFBundleVersion</key>
-	<string>26</string>
-	<key>UIFileSharingEnabled</key>
-	<true/>
+	<string>29</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描 MyNet 配对二维码完成设备绑定</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>发现并验证同一局域网内已授权的 MyNet 设备，供组网和相册备份使用。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>在本机筛选你允许访问的照片和视频，仅备份到你确认的同账号设备。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
+	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>

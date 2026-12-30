@@ -30,3 +30,8 @@ patch-upstream:
 
 clean:
 	rm -rf build dist gnb_ios/gnb_ios.xcodeproj
+
+# Local development only. The release build still consumes the approved pin.
+.PHONY: build-lan-dev
+build-lan-dev:
+	MYNET_GNB_ROOT="$(abspath ../mynet_gnb_main)" ./scripts/build_gnb_ios.sh iphoneos

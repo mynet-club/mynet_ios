@@ -534,6 +534,7 @@ struct PeerDetailView: View {
                     detailRow("虚拟 IP", peer.ip.isEmpty ? "-" : peer.ip)
                     detailRow("状态", !online ? "离线" : (isSelf ? "本机 · 在线" : "在线"))
                     detailRow("链路", peer.linkLabel)
+                    if peer.isLANNeighbor() { detailRow("邻居关系", "同局域网") }
                     if peer.latencyMs > 0 { detailRow("延迟", "\(peer.latencyMs) ms") }
                     detailRow("收 / 发", "↓\(fmtBytes(peer.rx))  ↑\(fmtBytes(peer.tx))")
                     if isSelf {

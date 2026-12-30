@@ -12,6 +12,8 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+swiftc -O gnb_ios/App/Album{Query,Models,Batch}.swift tests/album_batch.swift -o "$work/batch"
+"$work/batch"
 swiftc gnb_ios/App/AlbumQuery.swift tests/album_query.swift -o "$work/query"
 "$work/query"
 swiftc -O gnb_ios/App/Album{Query,Models,Store}.swift tests/album_store.swift -o "$work/store"

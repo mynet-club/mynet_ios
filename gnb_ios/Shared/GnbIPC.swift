@@ -13,6 +13,10 @@ struct PeerInfo: Identifiable, Equatable {
     var proxyReady = false
     var connectionStatus = ""
     var transport = ""
+    var lanVerifiedAt: UInt64 = 0
+    func isLANNeighbor(at now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> Bool {
+        transport != "utc_tcp" && lanVerifiedAt > 0 && now >= lanVerifiedAt && now - lanVerifiedAt <= 6
+    }
     var online: Bool { direct || connectionStatus == "relay" }
     var linkLabel: String {
         guard online else { return "未连接" }
@@ -83,7 +87,8 @@ enum GnbStatusStore {
                 lastSeen: UInt64(max(0, (obj["last_seen"] as? NSNumber)?.int64Value ?? 0)),
                 proxyReady: (obj["proxy_ready"] as? Bool) ?? false,
                 connectionStatus: obj["connection_status"] as? String ?? "",
-                transport: obj["transport"] as? String ?? ""
+                transport: obj["transport"] as? String ?? "",
+                lanVerifiedAt: (obj["lan_verified_at"] as? NSNumber)?.uint64Value ?? 0
             )
         }
     }

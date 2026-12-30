@@ -518,10 +518,14 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
         int relay = mynet_mobile_relay_active(n, g_gnb_core->now_time_sec);
         int direct = relay ? 0 : mynet_mobile_measured_family(n, g_gnb_core->now_time_sec);
         int64_t latency = direct == 6 ? n->addr6_ping_latency_usec : n->addr4_ping_latency_usec;
+        unsigned long long lan_verified_at = 0;
+#ifdef GNB_IOS_LAN_EVIDENCE
+        lan_verified_at = gnb_ios_lan_verified_at(g_gnb_core, (size_t)i);
+#endif
         long long latency_ms = direct ? (long long)(latency / 1000) : 0;
         off += (size_t)snprintf(buf + off, buf_size - off,
                  "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"latency_ms\":%lld,"
-                 "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu}",
+                 "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu,\"lan_verified_at\":%llu}",
                  first ? "" : ",",
                  (unsigned long long)n->uuid64,
                  ip4,
@@ -532,7 +536,7 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                  ready ? "true" : "false",
                  (unsigned long long)n->out_bytes,
                  (unsigned long long)n->in_bytes,
-                 (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec));
+                 (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec), lan_verified_at);
         first = 0;
     }
     size_t tail = (size_t)snprintf(buf + off, buf_size - off, "]");

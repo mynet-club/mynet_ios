@@ -215,6 +215,10 @@ struct AlbumHome: View {
           .frame(width: 48, height: 48).background(Color.blue.opacity(0.1), in: Circle())
         VStack(alignment: .leading, spacing: 5) {
           Text(b.dest == nil ? "选择接收设备" : name).font(.headline).foregroundColor(.primary)
+          if model.running, let id = b.dest?.node, let peer = model.peers.first(where: { $0.id == id }) {
+            Text("GNB " + peer.linkLabel + (peer.isLANNeighbor() ? " · 同局域网" : ""))
+              .font(.caption).foregroundColor(.secondary)
+          }
           if let free = b.free, b.wifiReady {
             Text("可用 " + albumBytes(free)).font(.subheadline).foregroundColor(.secondary)
           } else {

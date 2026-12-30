@@ -71,6 +71,7 @@ final class AlbumClient: NSObject, URLSessionTaskDelegate {
         as? String
     else { throw AlbumError.disconnected }
     do {
+      var attempt = 0
       while true {
         try Task.checkCancellation()
         guard policy.active(), policy.allows(monitor.currentPath) else { throw AlbumError.network }
@@ -85,7 +86,9 @@ final class AlbumClient: NSObject, URLSessionTaskDelegate {
           else { throw AlbumError.unavailable }
           return
         case "failed", "cancelled", "paused": throw AlbumError.disconnected
-        default: try await Task.sleep(nanoseconds: 750_000_000)
+        default:
+          try await Task.sleep(nanoseconds: AlbumBatch.pollDelay(attempt))
+          attempt = min(3, attempt + 1)
         }
       }
     } catch {
@@ -121,59 +124,40 @@ actor AlbumTransfer {
     }
     return manifest
   }
-  func transfer(
+  // Staging stays off the main actor. PhotoKit streams into private files;
+  // only metadata is retained while assembling the batch.
+  func stage(
     _ item: AlbumItem, _ policy: AlbumPolicy, _ dest: Destination, _ monitor: NWPathMonitor
-  ) async throws -> AlbumReceipt {
-    func validate() throws {
-      try Task.checkCancellation()
-      let p = monitor.currentPath
-      guard policy.active(), policy.allows(p)
-      else { throw AlbumError.network }
-      guard item.asset() != nil else { throw AlbumError.permission }
-    }
-    try validate()
+  ) async throws -> (AlbumReceipt, [AlbumUpload]) {
     let resources = try item.resources(policy)
     var manifest = [AlbumResource]()
-    let client = AlbumClient()
-    defer { client.close() }
-    var hashes = [String]()
-    var bytes: Int64 = 0
+    var uploads = [AlbumUpload]()
+    var dirs = [URL]()
+    var finished = false
+    defer {
+      if !finished { for dir in dirs { try? FileManager.default.removeItem(at: dir) } }
+    }
     for resource in resources {
-      try validate()
+      try Task.checkCancellation()
+      guard policy.active(), policy.allows(monitor.currentPath) else { throw AlbumError.network }
+      guard item.asset() != nil else { throw AlbumError.permission }
       let id = albumDigest(UUID().uuidString)
       let dir = dest.root.appendingPathComponent("out/" + id)
-      let fm = FileManager.default
-      try fm.createDirectory(
+      try FileManager.default.createDirectory(
         at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      var submitted = false
-      defer { if !submitted { try? fm.removeItem(at: dir) } }
+      dirs.append(dir)
       let name = (resource.originalFilename as NSString).lastPathComponent
       guard !name.isEmpty, name != ".", name != ".." else { throw AlbumError.unavailable }
-      let file = dir.appendingPathComponent(name)
       let entry = try await AlbumReader().read(
-        resource, file: file, policy: policy, monitor: monitor)
+        resource, file: dir.appendingPathComponent(name), policy: policy, monitor: monitor)
       manifest.append(entry)
-      let digest = entry.digest
-      let size = entry.size
-      if hashes.contains(digest) { continue }
-      try validate()
-      let (free, flags) = try await client.check(dest, [digest])
-      if !flags[0] {
-        guard free >= size, policy.stopAt == nil || free - size >= 5_368_709_120 else {
-          throw AlbumError.space
-        }
-        try validate()
-        submitted = true
-        try await client.send(dest, ids: [id], policy: policy, monitor: monitor)
-        submitted = false
-        guard try await client.check(dest, [digest]).1 == [true] else {
-          throw AlbumError.unavailable
-        }
-      }
-      hashes.append(digest)
-      bytes += size
+      uploads.append(AlbumUpload(id: id, digest: entry.digest, size: entry.size))
     }
-    return AlbumReceipt(hashes: hashes, bytes: bytes, time: Date(), resources: manifest)
+    var seen = Set<String>()
+    let distinct = uploads.filter { seen.insert($0.digest).inserted }
+    finished = true
+    return (AlbumReceipt(hashes: distinct.map(\.digest), bytes: distinct.reduce(0) { $0 + $1.size },
+                         time: Date(), resources: manifest), uploads)
   }
 }
 
@@ -755,7 +739,8 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     try Task.checkCancellation()
     job = b
     try await store.put(key + "job", b)
-    while let item = b.items.last {
+    var timings = AlbumTimings()
+    func validate(_ item: AlbumItem) throws {
       if b.automatic && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited
         && b.policy.limited?.contains(item.id) != true
       {
@@ -783,33 +768,115 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       if b.policy.power && ![.charging, .full].contains(UIDevice.current.batteryState) {
         throw AlbumError.network
       }
+      guard item.asset() != nil else { throw AlbumError.permission }
+    }
+    func stamp(_ item: AlbumItem) -> String {
+      item.stamp + (item.live && !b.policy.pairs ? ".still" : "")
+    }
+    var unknownSizes = 0
+    var remainingBytes: Int64 = 0
+    for item in b.items {
+      if let bytes = receipts[stamp(item)]?.bytes { remainingBytes += bytes }
+      else { unknownSizes += 1 }
+    }
+    while !b.items.isEmpty {
       let done = b.total - b.items.count - b.failed.count
       message = "核对与备份 \(done)/\(b.total) · \(albumBytes(b.bytes))"
-      do {
-        guard item.asset() != nil else { throw AlbumError.permission }
-        let stamp = item.stamp + (item.live && !b.policy.pairs ? ".still" : "")
-        if let r = receipts[stamp], !r.hashes.isEmpty,
-          try await client.check(d, r.hashes).1.allSatisfy({ $0 })
-        {
-          verified.insert(stamp)
-        } else {
-          let r = try await AlbumTransfer.shared.transfer(item, b.policy, d, monitor)
-          receipts[stamp] = r
-          verified.insert(stamp)
-          b.bytes += r.bytes
-          try await store.receipt(key, stamp, r)
+      var candidates = [AlbumItem]()
+      var hashes = Set<String>()
+      for item in b.items.suffix(AlbumBatch.maxItems).reversed() {
+        if item.video && !candidates.isEmpty { break }
+        try validate(item)
+        let cached = receipts[stamp(item)]?.hashes ?? []
+        if hashes.union(cached).count > AlbumBatch.maxDigests {
+          if candidates.isEmpty { candidates.append(item) }
+          break
         }
-      } catch AlbumError.unavailable { b.failed.append(item) } catch let error as NSError
-        where error.domain == PHPhotosErrorDomain
-      { b.failed.append(item) }
-      missing.remove(item.stamp)
-      b.items.removeLast()
-      if Date().timeIntervalSince(started) > 1 && b.bytes > initialBytes {
-        let rate = Double(b.bytes - initialBytes) / Date().timeIntervalSince(started)
+        hashes.formUnion(cached)
+        candidates.append(item)
+        if item.video { break }
+      }
+      guard !candidates.isEmpty else { throw AlbumError.unavailable }
+      var confirmed = Set<String>()
+      if !hashes.isEmpty {
+        let before = ProcessInfo.processInfo.systemUptime
+        let list = Array(hashes)
+        let (_, states) = try await client.check(d, list)
+        timings.check += ProcessInfo.processInfo.systemUptime - before
+        confirmed = Set(zip(list, states).compactMap { $0.1 ? $0.0 : nil })
+      }
+      var staged = [AlbumUpload]()
+      var prepared = [String: AlbumReceipt]()
+      var failed = Set<String>()
+      var pending = Set<String>()
+      var page = [AlbumItem]()
+      var stagedBytes: Int64 = 0
+      defer {
+        // An interrupted native session may still be reading its source files.
+        for file in staged where !pending.contains(file.id) {
+          try? FileManager.default.removeItem(at: d.root.appendingPathComponent("out/" + file.id))
+        }
+      }
+      let preparing = ProcessInfo.processInfo.systemUptime
+      for item in candidates {
+        try validate(item)
+        page.append(item)
+        let key = stamp(item)
+        if let r = receipts[key], !r.hashes.isEmpty, confirmed.isSuperset(of: r.hashes) { continue }
+        do {
+          let (receipt, uploads) = try await AlbumTransfer.shared.stage(item, b.policy, d, monitor)
+          prepared[key] = receipt
+          staged += uploads
+          stagedBytes += uploads.reduce(0) { $0 + $1.size }
+        } catch AlbumError.unavailable { failed.insert(key) }
+          catch let error as NSError where error.domain == PHPhotosErrorDomain { failed.insert(key) }
+        if stagedBytes >= AlbumBatch.softBytes || staged.count >= AlbumBatch.maxDigests { break }
+      }
+      timings.preparation += ProcessInfo.processInfo.systemUptime - preparing
+      func validatePage() throws {
+        for item in page where !failed.contains(stamp(item)) { try validate(item) }
+      }
+      try await AlbumBatch.upload(
+        staged, reserve: b.policy.stopAt == nil ? 0 : 5_368_709_120, timings: &timings,
+        check: { list in
+          try validatePage()
+          return try await client.check(d, list)
+        },
+        send: { ids in
+          try validatePage()
+          pending.formUnion(ids)
+          try await client.send(d, ids: ids, policy: b.policy, monitor: monitor)
+          pending.subtract(ids)
+        })
+      try validatePage()
+      // Only checkpoint an entire, verified prefix of the remaining stack.
+      for item in page {
+        let id = stamp(item)
+        if let bytes = receipts[id]?.bytes { remainingBytes -= bytes }
+        else { unknownSizes -= 1 }
+        if failed.contains(id) {
+          b.failed.append(item)
+        } else {
+          if var receipt = prepared[id] {
+            receipt.time = Date()
+            try await store.receipt(key, id, receipt)
+            receipts[id] = receipt
+            b.bytes += receipt.bytes
+          }
+          verified.insert(id)
+        }
+        missing.remove(item.stamp)
+        b.items.removeLast()
+      }
+      let elapsed = Date().timeIntervalSince(started)
+      if elapsed > 0 && b.bytes > initialBytes {
+        let rate = Double(b.bytes - initialBytes) / elapsed
         throughput = "平均处理 " + albumBytes(Int64(rate)) + "/秒"
-        let size = b.items.compactMap { receipts[$0.stamp]?.bytes }
-        if size.count == b.items.count && !size.isEmpty && rate > 0 {
-          throughput += " · 预计剩余 " + String(Int(Double(size.reduce(0, +)) / rate)) + " 秒"
+        if unknownSizes == 0 && remainingBytes > 0 && rate > 0 {
+          throughput += " · 预计剩余 " + String(Int(Double(remainingBytes) / rate)) + " 秒"
+        }
+        if timings.send > 0 {
+          throughput += " · 上传阶段 " + albumBytes(Int64(Double(timings.submittedBytes) / timings.send)) + "/秒"
         }
       }
       job = b
@@ -820,7 +887,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       "已核对 \(b.total-b.failed.count)/\(b.total) · \(albumBytes(b.bytes))"
       + (b.failed.isEmpty ? "" : " · \(b.failed.count) 项原件不可用或核对失败")
     let summary =
-      b.policy.filter.summary + " · " + message
+      b.policy.filter.summary + " · " + message + " · " + timings.summary
       + (b.retries > 0 ? " · 重试 " + String(b.retries) + " 次" : "")
     history = Array(([Date().formatted() + " " + summary] + history).prefix(50))
     try await store.put(key + "history", history)

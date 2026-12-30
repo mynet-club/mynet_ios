@@ -147,6 +147,9 @@ struct PeerRowCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 3) {
+                if !isSelf && peer.isLANNeighbor() {
+                    Text("同局域网").pillStyle(Palette.greenSoft, Palette.greenDark, size: 11)
+                }
                 Text(badge.text)
                     .pillStyle(badge.bg, badge.fg, size: 11)
                 Text(peer.latencyMs > 0 ? "\(peer.latencyMs) ms" : "-")

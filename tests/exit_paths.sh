@@ -15,6 +15,10 @@ if [[ -z "${MYNET_GNB_ROOT:-}" ]]; then
     done
 fi
 g=${MYNET_GNB_ROOT:?Missing pinned GNB source}
+if [[ -f "$g/src/gnb_lan_ios.h" ]]; then
+    cc -std=gnu11 -I"$g/src" tests/lan_ios.c -o "$tmp/lan"
+    "$tmp/lan"
+fi
 make build-lib-host
 lib=dist/host-check/libgnb_ios.a
 flags=(-Wl,-dead_strip -std=gnu11 -DGNB_IOS_BUILD=1 -Inative -I"$g/src" -I"$g/libs"
