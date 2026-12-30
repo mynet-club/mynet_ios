@@ -15,8 +15,21 @@ struct AlbumQuery: Codable, Equatable {
   var tokyo = false, noLocation = false
   var westLake = false, undated = false
   var collection: String?
+  struct Nearby: Codable, Equatable {
+    let latitude, longitude: Double
+    var kilometers: Double = 5
+    func contains(_ lat: Double, _ lon: Double) -> Bool {
+      let rad = Double.pi / 180
+      let a =
+        pow(sin((lat - latitude) * rad / 2), 2) + cos(lat * rad) * cos(latitude * rad)
+        * pow(sin((lon - longitude) * rad / 2), 2)
+      return 12742 * asin(sqrt(min(1, a))) <= kilometers
+    }
+  }
+  var nearby: Nearby?
   var summary: String {
     var parts = [media.rawValue]
+    if let area = nearby { parts.append("所选拍摄点附近 \(Int(area.kilometers)) 公里") }
     if favorite { parts.append("收藏") }
     if omitScreens { parts.append("排除截图") }
     if omitRecordings { parts.append("排除录屏") }
@@ -43,6 +56,9 @@ struct AlbumQuery: Codable, Equatable {
       return false
     }
     if undated && date != nil { return false }
+    if let area = nearby {
+      guard let lat = latitude, let lon = longitude, area.contains(lat, lon) else { return false }
+    }
     if westLake {
       guard let lat = latitude, let lon = longitude,
         pow((lat - 30.245) * 111, 2) + pow((lon - 120.147) * 96, 2) <= 16
@@ -68,7 +84,12 @@ struct AlbumQuery: Codable, Equatable {
 
   static func parse(_ input: String, now: Date = Date(), calendar c: Calendar = .current) -> Self {
     var q = Self()
-    var s = input
+    var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty, s.count <= 256 else {
+      q.uncertain = true
+      return q
+    }
+    s = s.replacingOccurrences(of: "号", with: "日").replacingOccurrences(of: "最近一周", with: "最近7天")
     func take(_ word: String) -> Bool {
       guard s.contains(word) else { return false }
       s = s.replacingOccurrences(of: word, with: "")
@@ -88,6 +109,17 @@ struct AlbumQuery: Codable, Equatable {
       if q.media != .all { q.uncertain = true }
       q.media = kind
     }
+    for (label, offset) in [("今天", 0), ("昨天", -1), ("前天", -2), ("本月", 0), ("上个月", -1), ("上月", -1)]
+    where take(label) {
+      if q.from != nil { q.uncertain = true }
+      let unit: Calendar.Component = label.hasSuffix("月") ? .month : .day
+      if let start = c.dateInterval(of: unit, for: now)?.start {
+        q.from = c.date(byAdding: unit, value: offset, to: start)
+        q.until = c.date(byAdding: unit, value: offset + 1, to: start)
+      }
+      if q.from == nil || q.until == nil { q.uncertain = true }
+    }
+    if [q.noLocation, q.tokyo, q.westLake].filter({ $0 }).count > 1 { q.uncertain = true }
     for days in [7, 30, 90] where take("最近\(days)天") || take("近\(days)天") {
       if q.from != nil { q.uncertain = true }
       q.until = c.date(byAdding: .day, value: 1, to: c.startOfDay(for: now))
@@ -104,6 +136,7 @@ struct AlbumQuery: Codable, Equatable {
     func number(_ unit: String) -> Int? {
       guard let r = s.range(of: "[0-9]+" + unit, options: .regularExpression) else { return nil }
       let value = Int(s[r].dropLast())
+      if value == nil { q.uncertain = true }
       s.removeSubrange(r)
       return value
     }
@@ -122,7 +155,7 @@ struct AlbumQuery: Codable, Equatable {
       q.until = c.date(byAdding: d != nil ? .day : m != nil ? .month : .year, value: 1, to: a)
     }
     for word in ["拍摄于", "拍摄", "拍", "的", "在", "，", ",", " ", "所有"] { _ = take(word) }
-    if !s.isEmpty || q == Self() { q.uncertain = true }
+    if !s.isEmpty || q == Self() || (q.undated && q.from != nil) { q.uncertain = true }
     return q
   }
 }

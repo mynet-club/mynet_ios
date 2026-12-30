@@ -14,6 +14,9 @@ struct AlbumPair: View {
   @State var peers = [String: String]()
 
   func prepare() async {
+    busy = true
+    defer { busy = false }
+    recipient = ""
     let client = AlbumClient()
     defer { client.close() }
     do {
@@ -36,6 +39,7 @@ struct AlbumPair: View {
         if key != id { names[key] = row["node_name"] as? String ?? "我的设备" }
       }
       peers = names
+      if names.count == 1, let only = names.keys.first { recipient = only }
       request = id + "/" + cert + "/" + albumDigest(UUID().uuidString)
       expiry = Date().addingTimeInterval(180)
       message = names.isEmpty ? "同账号下未发现其他设备" : ""
@@ -110,6 +114,14 @@ struct AlbumPair: View {
             Text("切换设备后需重新确认自动备份。").font(.caption)
           }
         }
+      }
+      if !request.isEmpty {
+        Button("重新生成配对请求") {
+          shortCode = ""
+          cert = ""
+          request = ""
+          Task { await prepare() }
+        }.disabled(busy)
       }
       if busy { ProgressView() }
       if !message.isEmpty { Text(message) }

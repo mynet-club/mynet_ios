@@ -13,6 +13,8 @@ struct AlbumSettings: View {
             .navigationTitle("相册备份")
             .toolbar { Button("完成") { show = false } }
         }.navigationViewStyle(.stack)
+          .preferredColorScheme(
+            UIScreen.main.traitCollection.userInterfaceStyle == .dark ? .dark : .light)
       }
   }
 }
@@ -211,6 +213,18 @@ private struct AlbumHome: View {
       stopScenes()
       b.forgetView()
     }
+    .onChange(of: b.auth) { _ in
+      inspecting?.cancel()
+      stopScenes()
+      confirm = false
+      autoConfirm = false
+      preview = nil
+      batch = []
+      excluded = []
+      undoSelection = []
+      filter = AlbumQuery()
+      previous = AlbumQuery()
+    }
     .onChange(of: model.exitIdentity) { _ in
       b.pause()
       b.forgetView()
@@ -226,6 +240,16 @@ private struct AlbumHome: View {
     .sheet(item: $preview) { item in
       NavigationView {
         AlbumTile(item: item, large: true).navigationTitle(day(item)).toolbar {
+          if let lat = item.lat, let lon = item.lon {
+            Button("找附近照片") {
+              previous = filter
+              filter = AlbumQuery(nearby: .init(latitude: lat, longitude: lon))
+              mode = 0
+              stopScenes()
+              details = true
+              preview = nil
+            }
+          }
           Button("完成") { preview = nil }
         }
       }
@@ -281,6 +305,12 @@ private struct AlbumHome: View {
         "已备份 \(b.completedCount) · 待补传 \(b.missingCount) · 待核对 \(max(0,b.items.count-b.completedCount-b.missingCount))"
       )
       if let date = b.lastCheck { Text("最近核对 " + date.formatted()).font(.caption) }
+      if b.free != nil && !b.checking && !b.items.isEmpty {
+        Button("从接收端恢复备份记录") {
+          review(matches.filter { !b.known($0) && !excluded.contains($0.id) }, restoring: true)
+        }.disabled(b.running || b.scanning || b.job != nil || filter.uncertain || matches.isEmpty)
+        Text("更换或重装手机后，在预览中核算容量与重复项。仅核对已选原件的摘要，匹配后重建记录，不上传原件。").font(.caption)
+      }
       Button("重新核对") { b.reload() }.disabled(b.running || b.checking)
       Button(b.activeCollection == nil ? "备份剩余" : "备份本相簿剩余") {
         review(matches.filter { !b.known($0) && !excluded.contains($0.id) })
@@ -292,6 +322,7 @@ private struct AlbumHome: View {
   var filters: some View {
     Section("在本机智能筛选") {
       TextField("去年十月在东京拍的视频，去掉录屏", text: $text)
+      Text("可用系统键盘听写，听写是否联网取决于系统设置。解析在本机完成。").font(.caption)
       Button("解析条件") {
         previous = filter
         var words = text
@@ -307,7 +338,10 @@ private struct AlbumHome: View {
       }
       if filter.uncertain {
         Text("部分条件无法确定，请改写或手动设置。未自动扩大范围。")
-        Button("改为手动筛选") { filter = AlbumQuery() }
+        Button("保留已识别条件，手动补选") {
+          filter.uncertain = false
+          details = true
+        }
       }
       HStack {
         ForEach([7, 30, 90], id: \.self) { n in
@@ -339,6 +373,16 @@ private struct AlbumHome: View {
         Toggle("排除截图", isOn: $filter.omitScreens)
         Toggle("排除录屏", isOn: $filter.omitRecordings)
         Toggle("上次以来未核实", isOn: $filter.missing)
+        if let area = filter.nearby {
+          Stepper(
+            "拍摄点附近 \(Int(area.kilometers)) 公里",
+            value: Binding(
+              get: { filter.nearby?.kilometers ?? 5 }, set: { filter.nearby?.kilometers = $0 }),
+            in: 1...100)
+          Button("清除拍摄点") { filter.nearby = nil }
+        } else {
+          Text("长按带定位的缩略图，可查找同一拍摄点附近的照片。位置仅在本机计算。").font(.caption)
+        }
         Toggle("东京中心约 30 公里", isOn: $filter.tokyo)
         Toggle("杭州西湖约 4 公里", isOn: $filter.westLake)
         Toggle("无拍摄日期", isOn: $filter.undated)
@@ -370,7 +414,7 @@ private struct AlbumHome: View {
             + z.addingTimeInterval(-1).formatted(date: .numeric, time: .omitted))
       }
       Text(filter.summary).font(.footnote)
-      if filter.tokyo || filter.westLake { Text("无定位的项目不参与地点匹配") }
+      if filter.nearby != nil || filter.tokyo || filter.westLake { Text("无定位的项目不参与地点匹配") }
 
     }
   }
@@ -492,6 +536,7 @@ private struct AlbumHome: View {
       defer { client.close() }
       var seen = Set<String>()
       var errors = 0
+      var restored = 0
       for (index, item) in items.enumerated() {
         if Task.isCancelled { return }
         do {
@@ -516,6 +561,9 @@ private struct AlbumHome: View {
                 hashes: hashes, bytes: sizes.values.reduce(0, +), time: Date(), resources: resources
               )
               try await b.store.receipt(d.pin, stamp, receipt)
+              try Task.checkCancellation()
+              guard b.pin == d.pin else { throw AlbumError.changed }
+              restored += 1
               b.receipts[stamp] = receipt
               b.verified.insert(stamp)
             }
@@ -526,12 +574,14 @@ private struct AlbumHome: View {
           seen.formUnion(hashes)
         } catch { errors += 1 }
         if Task.isCancelled { return }
-        measureMessage = "已检查 \(index+1)/\(items.count) 项 · 无法核算 \(errors) 项"
+        measureMessage = "已检查 \(index+1)/\(items.count) 项 · 已匹配 \(restored) 项 · 无法核算 \(errors) 项"
       }
       inspecting = nil
     }
   }
-  func review(_ list: [AlbumItem]) {
+  @State var restoring = false
+  func review(_ list: [AlbumItem], restoring: Bool = false) {
+    self.restoring = restoring
     guard !list.isEmpty else {
       b.message = "没有待备份的已选项目"
       return
@@ -582,20 +632,26 @@ private struct AlbumHome: View {
             Text("另有 \(todo.count-estimates.count) 项大小未知，将逐项核对。重复内容不会重传。")
           }
         }
-        Button("开始备份 · \(todo.count) 项") {
-          guard target == b.pin else { return }
-          confirm = false
-          Task { await b.start(todo, filter: filter) }
-        }.disabled(
-          inspecting != nil || b.checking || short || todo.isEmpty || target.isEmpty
-            || target != b.pin
-            || (b.free ?? 0) <= 0
-            || b.running
-            || b.job != nil)
+        if !restoring {
+          Button("开始备份 · \(todo.count) 项") {
+            guard target == b.pin else { return }
+            confirm = false
+            Task { await b.start(todo, filter: filter) }
+          }.disabled(
+            !b.access || inspecting != nil || b.checking || short || todo.isEmpty || target.isEmpty
+              || target != b.pin
+              || (b.free ?? 0) <= 0
+              || b.running
+              || b.job != nil)
+        } else {
+          Text("仅恢复已匹配的记录，不会发送原件。")
+        }
       }.onDisappear {
         inspecting?.cancel()
         inspecting = nil
-      }.navigationTitle("确认备份").toolbar { Button("返回修改") { confirm = false } }
+      }.navigationTitle(restoring ? "恢复备份记录" : "确认备份").toolbar {
+        Button("返回修改") { confirm = false }
+      }
     }
   }
 }

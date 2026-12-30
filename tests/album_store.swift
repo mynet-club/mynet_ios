@@ -36,6 +36,29 @@ import Foundation
     let restart = AlbumStore(directory: dir)
     let loaded = try await restart.resume("A")
     precondition(loaded?.items.count == 2 && loaded?.failed.count == 1 && loaded?.bytes == 10)
+    // A stale checkpoint must not shorten a newly confirmed batch.
+    var fresh = AlbumJob(policy: AlbumPolicy(), items: Array(list.prefix(5)), total: 5)
+    fresh.automatic = true
+    fresh.policy.limited = [first.id]
+    fresh.policy.filter.nearby = .init(latitude: 35, longitude: 140)
+    try await restart.put("Ajob", fresh)
+    let untouched = try await db.resume("A")
+    precondition(
+      untouched?.items.count == 5 && untouched?.failed.isEmpty == true && untouched?.bytes == 0)
+    precondition(
+      untouched?.policy.limited == [first.id] && untouched?.policy.filter == fresh.policy.filter)
+    let other = try await db.resume("B")
+    precondition(other == nil)
+    let cancelled = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try await db.synchronize("B", [])
+    }
+    do {
+      try await cancelled.value
+      preconditionFailure("Expected cancellation")
+    } catch is CancellationError {}
+    let afterRollback = try await db.receipts("B")
+    precondition(afterRollback.count == 1)
     try await restart.endJob("A")
     let pending = try await db.resume("A")
     precondition(pending == nil)

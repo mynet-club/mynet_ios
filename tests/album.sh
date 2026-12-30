@@ -56,7 +56,8 @@ for i in range(2):
         f.write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',96,96,8,2,0,0,0))
                 +chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))
 PY
-xcrun simctl addmedia "$id" 0.png 1.png
+ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -t 8 -c:v libx264 -preset ultrafast -pix_fmt yuv420p sample.mov
+xcrun simctl addmedia "$id" 0.png 1.png sample.mov
 xcodegen generate
 check_ui() {
   xcrun simctl privacy "$id" "$1" photos club.mynet.gnb

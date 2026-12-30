@@ -259,8 +259,14 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskID, using: .main) { task in
       Task { @MainActor in
         let service = AlbumBackup.shared
-        task.expirationHandler = { Task { @MainActor in service.work?.cancel() } }
-        let ok = await service.run()
+        let token = UUID()
+        task.expirationHandler = {
+          Task { @MainActor in
+            if service.backgroundToken == token { service.work?.cancel() }
+          }
+        }
+        let ok = await service.run(background: token)
+        task.expirationHandler = nil
         task.setTaskCompleted(success: ok)
         service.schedule()
       }
@@ -455,17 +461,25 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     message = "已开启 · 等待系统调度"
     schedule()
   }
-  func run() async -> Bool {
+  private var backgroundToken: UUID?
+  func run(background: UUID? = nil) async -> Bool {
     if auth != PHPhotoLibrary.authorizationStatus(for: .readWrite) {
       reload()
       return false
     }
-    if opened && !running {
+    if opened && !running && background == nil {
       reload()
       return false
     }
     guard enabled, !running, let key = UserDefaults.standard.string(forKey: autoKey) else {
       return false
+    }
+    backgroundToken = background
+    defer { backgroundToken = nil }
+    if background != nil {
+      indexTask?.cancel()
+      checking = false
+      scanning = false
     }
     return await launch {
       let client = AlbumClient()
@@ -485,6 +499,10 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       guard p.allows(self.monitor.currentPath),
         !p.power || [.charging, .full].contains(UIDevice.current.batteryState)
       else { throw AlbumError.network }
+      try Task.checkCancellation()
+      guard self.enabled, UserDefaults.standard.string(forKey: self.autoKey) == key else {
+        return false
+      }
       self.policy = p
       self.dest = d
       self.receipts = try await self.store.receipts(key)
@@ -509,7 +527,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     }
   }
   func start(_ list: [AlbumItem], resume: Bool = false, filter: AlbumQuery = AlbumQuery()) async {
-    guard let d = dest, !running, access else { return }
+    guard let d = dest, !running, access, resume || job == nil else { return }
     indexTask?.cancel()
     checking = false
     scanning = false
@@ -565,9 +583,15 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     defer { throughput = "" }
     let client = AlbumClient()
     defer { client.close() }
+    try Task.checkCancellation()
     job = b
     try await store.put(key + "job", b)
     while let item = b.items.last {
+      if b.automatic && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited
+        && b.policy.limited?.contains(item.id) != true
+      {
+        throw AlbumError.permission
+      }
       if b.automatic && (!enabled || UserDefaults.standard.string(forKey: autoKey) != key) {
         throw AlbumError.changed
       }
