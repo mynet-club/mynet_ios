@@ -49,6 +49,11 @@ struct AlbumItem: Identifiable, Codable {
 }
 
 struct AlbumPolicy: Codable {
+  var stopAt: Date?
+  static func todayEnd(_ now: Date = Date(), calendar: Calendar = .current) -> Date? {
+    calendar.dateInterval(of: .day, for: now)?.end
+  }
+  func active(at now: Date = Date()) -> Bool { stopAt.map { now < $0 } ?? true }
   var approval = UUID().uuidString
   var cloud = false, power = false, pairs = true
   static func permitsBackup(

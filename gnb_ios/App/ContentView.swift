@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var scannerVisible = false
+    @State private var showAlbum = false
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -26,8 +27,16 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.light)
+        .sheet(isPresented: $showAlbum) {
+            NavigationView {
+                AlbumHome(model: model)
+                    .navigationTitle("相册备份")
+                    .toolbar { Button("完成") { showAlbum = false } }
+            }.navigationViewStyle(.stack)
+        }
         #if DEBUG
         .task {
+            if ProcessInfo.processInfo.environment["MYNET_OPEN_ALBUM"] == "1" { showAlbum = true }
             guard ProcessInfo.processInfo.environment["MYNET_DEBUG_CONNECT"] == "1" else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if !Task.isCancelled && !model.running && !model.reconnecting {

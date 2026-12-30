@@ -61,7 +61,10 @@ private struct TileFrames: PreferenceKey {
   }
 }
 
-private struct AlbumHome: View {
+struct AlbumHome: View {
+  @State private var todayConfirm = false
+  @State private var todayPhotos = [AlbumItem]()
+  @State private var todayEnd = Date.distantPast
   @State var slide = false
   @State var dragging: Bool?
   @State var frames = [String: CGRect]()
@@ -165,6 +168,9 @@ private struct AlbumHome: View {
         Text(b.message)
         if !b.throughput.isEmpty { Text(b.throughput).font(.caption) }
         if let job = b.job {
+          if let end = job.policy.stopAt {
+            Text(Date() < end ? "仅今天 · Wi-Fi 续传至午夜" : "已过期，取消剩余任务可重新选择")
+          }
           ProgressView(
             value: Double(job.total - job.items.count - job.failed.count),
             total: Double(max(1, job.total)))
@@ -182,6 +188,20 @@ private struct AlbumHome: View {
         }
       }
       permission
+      if b.access && b.opened && !b.enabled && b.job == nil && b.activeCollection == nil {
+        Section("仅今天 · 所有已授权照片") {
+          Text("包含实况配对视频，排除独立视频和隐藏项目。不下载 iCloud 原件。仅非计费 Wi-Fi，午夜停止。")
+          Button("今天备份全部已授权照片") {
+            guard let end = AlbumPolicy.todayEnd() else { return }
+            todayEnd = end
+            todayPhotos = b.items.filter { !$0.video && !b.known($0) }
+            target = b.pin
+            todayConfirm = true
+          }.disabled(
+            !b.wifiReady || b.scanning || b.checking || b.running || b.free == nil
+              || b.items.isEmpty)
+        }
+      }
       if b.enabled && !b.opened { Button("关闭自动备份") { b.disable() } }
       if b.access && b.opened {
         summary
@@ -219,6 +239,8 @@ private struct AlbumHome: View {
       stopScenes()
       confirm = false
       autoConfirm = false
+      todayConfirm = false
+      todayPhotos = []
       preview = nil
       batch = []
       excluded = []
@@ -256,6 +278,20 @@ private struct AlbumHome: View {
       }
     }
     .sheet(isPresented: $confirm) { confirmation }
+    .alert("今天备份 \(todayPhotos.count) 项？", isPresented: $todayConfirm) {
+      if !todayPhotos.isEmpty {
+        Button("立即备份") {
+          let photos = todayPhotos
+          let end = todayEnd
+          let pin = target
+          todayPhotos = []
+          Task { await b.backupToday(photos, target: pin, end: end) }
+        }
+      }
+      Button("取消", role: .cancel) { todayPhotos = [] }
+    } message: {
+      Text("接收位置：\(name) · 接收的照片。范围为当前授权的全部可见照片，不使用手动筛选。仅本机原件，允许后台续传至手机当地午夜，不开启每日备份。")
+    }
     .alert("开启自动备份？", isPresented: $autoConfirm) {
       Button("确认开启") { if b.pin == target { Task { await b.enable(filter) } } }
       Button("取消", role: .cancel) {}

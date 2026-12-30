@@ -64,7 +64,8 @@ final class AlbumClient: NSObject, URLSessionTaskDelegate {
   func send(_ dest: Destination, ids: [String], policy: AlbumPolicy, monitor: NWPathMonitor)
     async throws
   {
-    guard policy.allows(monitor.currentPath) else { throw AlbumError.network }
+    try Task.checkCancellation()
+    guard policy.active(), policy.allows(monitor.currentPath) else { throw AlbumError.network }
     guard
       let id = try await call("photo-repair", ["node": dest.node, "cert": dest.cert, "files": ids])
         as? String
@@ -72,7 +73,7 @@ final class AlbumClient: NSObject, URLSessionTaskDelegate {
     do {
       while true {
         try Task.checkCancellation()
-        guard policy.allows(monitor.currentPath) else { throw AlbumError.network }
+        guard policy.active(), policy.allows(monitor.currentPath) else { throw AlbumError.network }
         guard let status = try await call("photo-status", ["id": id]) as? [String: Any] else {
           throw AlbumError.disconnected
         }
@@ -126,7 +127,7 @@ actor AlbumTransfer {
     func validate() throws {
       try Task.checkCancellation()
       let p = monitor.currentPath
-      guard policy.allows(p)
+      guard policy.active(), policy.allows(p)
       else { throw AlbumError.network }
       guard item.asset() != nil else { throw AlbumError.permission }
     }
@@ -158,7 +159,9 @@ actor AlbumTransfer {
       try validate()
       let (free, flags) = try await client.check(dest, [digest])
       if !flags[0] {
-        guard free >= size else { throw AlbumError.space }
+        guard free >= size, policy.stopAt == nil || free - size >= 5_368_709_120 else {
+          throw AlbumError.space
+        }
         try validate()
         submitted = true
         try await client.send(dest, ids: [id], policy: policy, monitor: monitor)
@@ -285,10 +288,14 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     schedule()
   }
   func schedule() {
-    guard enabled else { return }
+    guard enabled || todayApproval != nil else { return }
+    if let approval = todayApproval, Date() >= approval.end {
+      disarmToday()
+      return
+    }
     let req = BGProcessingTaskRequest(identifier: Self.taskID)
     req.requiresNetworkConnectivity = true
-    req.requiresExternalPower = policy.power
+    req.requiresExternalPower = todayApproval == nil && policy.power
     req.earliestBeginDate = Date(timeIntervalSinceNow: 900)
     do { try BGTaskScheduler.shared.submit(req) } catch { message = "系统未安排后台任务，请检查后台刷新" }
   }
@@ -303,6 +310,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       albums = [:]
     }
     if !access {
+      disarmToday()
       work?.cancel()
       items = []
       albums = [:]
@@ -474,12 +482,84 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     message = "已开启 · 等待系统调度"
     schedule()
   }
+  private let todayKey = "album.once.today.v1"
+  private var todayApproval: (pin: String, approval: String, end: Date)? {
+    guard let saved = UserDefaults.standard.dictionary(forKey: todayKey),
+      let pin = saved["pin"] as? String, let approval = saved["approval"] as? String,
+      let end = saved["end"] as? Date
+    else { return nil }
+    return (pin, approval, end)
+  }
+  private func disarmToday() {
+    UserDefaults.standard.removeObject(forKey: todayKey)
+    if !enabled { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskID) }
+  }
+  func backupToday(_ photos: [AlbumItem], target: String, end: Date) async {
+    guard let d = dest, d.pin == target, access, !running, !enabled, job == nil,
+      end > Date(), end == AlbumPolicy.todayEnd(), !photos.isEmpty,
+      photos.allSatisfy({ !$0.video }), policy.allows(monitor.currentPath)
+    else {
+      message = "请重新确认 Wi-Fi、照片权限和接收设备"
+      return
+    }
+    forgetView()
+    checking = false
+    scanning = false
+    var p = AlbumPolicy()
+    p.stopAt = end
+    p.pin = target
+    p.filter.media = .photos
+    p.limited = auth == .limited ? Set(photos.map(\.id)) : nil
+    let batch = AlbumJob(
+      automatic: true, policy: p, items: Array(photos.reversed()), total: photos.count)
+    _ = await launch {
+      guard try await self.store.resume(target) == nil, self.pin == target else {
+        throw AlbumError.changed
+      }
+      try Task.checkCancellation()
+      try await self.store.put(target + "job", batch)
+      self.job = batch
+      UserDefaults.standard.set(
+        ["pin": target, "approval": p.approval, "end": end] as [String: Any], forKey: self.todayKey)
+      self.schedule()
+      return try await self.process(batch, d)
+    }
+  }
+  private func resumeToday(
+    _ approval: (pin: String, approval: String, end: Date), background: UUID?
+  ) async -> Bool {
+    guard !running else { return false }
+    guard Date() < approval.end, access else {
+      disarmToday()
+      message = "本次授权已结束，已保留完成记录"
+      return false
+    }
+    backgroundToken = background
+    defer { backgroundToken = nil }
+    return await launch {
+      let client = AlbumClient()
+      defer { client.close() }
+      let d = try await client.destination()
+      guard d.pin == approval.pin, let batch = try await self.store.resume(d.pin),
+        batch.automatic, batch.policy.pin == d.pin, batch.policy.approval == approval.approval,
+        batch.policy.stopAt == approval.end, !batch.items.isEmpty
+      else {
+        self.disarmToday()
+        throw AlbumError.changed
+      }
+      self.dest = d
+      self.receipts = try await self.store.receipts(d.pin)
+      self.history = try await self.store.read(d.pin + "history", [String].self) ?? []
+      return try await self.process(batch, d)
+    }
+  }
   private var backgroundToken: UUID?
   func run(background: UUID? = nil) async -> Bool {
     if auth != PHPhotoLibrary.authorizationStatus(for: .readWrite) {
       reload()
       return false
     }
+    if let approval = todayApproval { return await resumeToday(approval, background: background) }
     if opened && !running && background == nil {
       reload()
       return false
@@ -551,7 +631,19 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     let next = resume ? job : AlbumJob(policy: p, items: list, total: list.count)
     guard var batch = next, batch.policy.pin == d.pin else { return }
     if resume {
-      batch.automatic = false
+      guard batch.policy.active() else {
+        message = "本次授权已过期，请取消剩余任务后重新选择"
+        return
+      }
+      if let end = batch.policy.stopAt {
+        UserDefaults.standard.set(
+          ["pin": d.pin, "approval": batch.policy.approval, "end": end] as [String: Any],
+          forKey: todayKey)
+        batch.automatic = true
+        schedule()
+      } else {
+        batch.automatic = false
+      }
       batch.retries += 1
     }
     if batch.items.isEmpty {
@@ -590,6 +682,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     defer { if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) } }
     let ok = await t.value
     if t.isCancelled && manualPause, var pending = job, pending.automatic {
+      if pending.policy.stopAt != nil { disarmToday() }
       pending.automatic = false
       pending.task = UUID().uuidString
       try? await store.put(pending.policy.pin + "job", pending)
@@ -601,6 +694,20 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
   }
   func process(_ batch: AlbumJob, _ d: Destination) async throws -> Bool {
     var b = batch
+    var timer: Task<Void, Never>?
+    if let end = b.policy.stopAt {
+      let current = work
+      timer = Task { @MainActor in
+        while !Task.isCancelled && Date() < end {
+          do {
+            try await Task.sleep(
+              nanoseconds: UInt64(min(30, max(0.01, end.timeIntervalSinceNow)) * 1e9))
+          } catch { return }
+        }
+        if !Task.isCancelled { current?.cancel() }
+      }
+    }
+    defer { timer?.cancel() }
     b.task = UUID().uuidString
     let key = d.pin
     let started = Date()
@@ -618,7 +725,15 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       {
         throw AlbumError.permission
       }
-      if b.automatic && (!enabled || UserDefaults.standard.string(forKey: autoKey) != key) {
+      if b.policy.stopAt != nil {
+        guard b.policy.active(), let approval = todayApproval,
+          approval.approval == b.policy.approval, approval.pin == key,
+          approval.end == b.policy.stopAt, !item.video
+        else {
+          disarmToday()
+          throw AlbumError.changed
+        }
+      } else if b.automatic && (!enabled || UserDefaults.standard.string(forKey: autoKey) != key) {
         throw AlbumError.changed
       }
       let path = monitor.currentPath
@@ -673,6 +788,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       + (b.retries > 0 ? " · 重试 " + String(b.retries) + " 次" : "")
     history = Array(([Date().formatted() + " " + summary] + history).prefix(50))
     try await store.put(key + "history", history)
+    if b.policy.stopAt != nil { disarmToday() }
     if b.failed.isEmpty {
       try await store.endJob(key)
       job = nil
@@ -681,6 +797,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
   }
   func cancel() async {
     let key = pin
+    if job?.policy.stopAt != nil { disarmToday() }
     work?.cancel()
     _ = await work?.value
     do { try await store.endJob(key) } catch {

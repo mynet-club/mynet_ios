@@ -2,6 +2,16 @@ import Foundation
 
 @main struct AlbumStoreTest {
   static func main() async throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/New_York")!
+    let dayStart = calendar.date(from: DateComponents(year: 2026, month: 3, day: 8))!
+    let midnight = AlbumPolicy.todayEnd(dayStart, calendar: calendar)!
+    precondition(midnight.timeIntervalSince(dayStart) == 23 * 3600)
+    var once = AlbumPolicy()
+    once.stopAt = midnight
+    let saved = try JSONDecoder().decode(AlbumPolicy.self, from: JSONEncoder().encode(once))
+    precondition(saved.active(at: midnight.addingTimeInterval(-1)) && !saved.active(at: midnight))
+    precondition(AlbumPolicy().active(at: midnight))
     for mask in 0..<32 {
       let allowed = AlbumPolicy.permitsBackup(
         connected: mask & 1 != 0, wifi: mask & 2 != 0, cellular: mask & 4 != 0,
