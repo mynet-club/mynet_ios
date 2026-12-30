@@ -103,8 +103,10 @@ final class AlbumReader: @unchecked Sendable {
 
 extension AlbumPolicy {
   func allows(_ path: NWPath) -> Bool {
-    path.status == .satisfied && !path.isConstrained
-      && (cellular || (!path.isExpensive && !path.usesInterfaceType(.cellular)))
+    Self.permitsBackup(
+      connected: path.status == .satisfied, wifi: path.usesInterfaceType(.wifi),
+      cellular: path.usesInterfaceType(.cellular), expensive: path.isExpensive,
+      constrained: path.isConstrained)
   }
 }
 extension AlbumItem {

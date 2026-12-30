@@ -2,6 +2,21 @@ import Foundation
 
 @main struct AlbumStoreTest {
   static func main() async throws {
+    for mask in 0..<32 {
+      let allowed = AlbumPolicy.permitsBackup(
+        connected: mask & 1 != 0, wifi: mask & 2 != 0, cellular: mask & 4 != 0,
+        expensive: mask & 8 != 0, constrained: mask & 16 != 0)
+      precondition(allowed == (mask == 3))
+    }
+    var legacy =
+      try JSONSerialization.jsonObject(with: JSONEncoder().encode(AlbumPolicy())) as! [String: Any]
+    legacy["cellular"] = true
+    let migrated = try JSONDecoder().decode(
+      AlbumPolicy.self, from: JSONSerialization.data(withJSONObject: legacy))
+    let stored =
+      try JSONSerialization.jsonObject(with: JSONEncoder().encode(migrated)) as! [String: Any]
+    precondition(stored["cellular"] == nil)
+    print("Wi-Fi policy matrix and legacy policy migration passed")
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let db = AlbumStore(directory: dir)

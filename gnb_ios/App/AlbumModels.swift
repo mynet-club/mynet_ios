@@ -50,7 +50,12 @@ struct AlbumItem: Identifiable, Codable {
 
 struct AlbumPolicy: Codable {
   var approval = UUID().uuidString
-  var cloud = false, cellular = false, power = false, pairs = true
+  var cloud = false, power = false, pairs = true
+  static func permitsBackup(
+    connected: Bool, wifi: Bool, cellular: Bool, expensive: Bool, constrained: Bool
+  ) -> Bool {
+    connected && wifi && !cellular && !expensive && !constrained
+  }
   var filter = AlbumQuery()
   var limited: Set<String>?
   var pin = ""

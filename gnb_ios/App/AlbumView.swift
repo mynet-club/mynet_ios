@@ -142,6 +142,7 @@ private struct AlbumHome: View {
     List {
       Section("备份到") {
         Label(name, systemImage: "desktopcomputer")
+        if !b.wifiReady { Text("等待非计费 Wi-Fi，蜂窝和低数据模式下暂停。") }
         if !b.management.isEmpty {
           Text(b.management == "online" ? "管理在线" : "管理状态 · " + b.management).font(.caption)
         }
@@ -506,7 +507,7 @@ private struct AlbumHome: View {
     Section("备份选项") {
       Group {
         Toggle("包含实况照片的配对视频", isOn: $b.policy.pairs)
-        Toggle("允许蜂窝和计费网络", isOn: $b.policy.cellular)
+        Label("仅在非计费 Wi-Fi 下备份", systemImage: "wifi")
         Toggle("仅充电时", isOn: $b.policy.power)
         Toggle("允许下载 iCloud 原件", isOn: $b.policy.cloud)
         Text("下载会占用流量与本机空间。低数据模式下暂停。").font(.caption)
@@ -518,7 +519,8 @@ private struct AlbumHome: View {
           target = b.pin
           autoConfirm = true
         }.disabled(
-          sceneIDs != nil || b.checking || b.free == nil || filter.uncertain || b.scanning
+          !b.wifiReady || sceneIDs != nil || b.checking || b.free == nil || filter.uncertain
+            || b.scanning
             || matches.isEmpty || mode != 0 || b.job != nil)
       }
       Text("自动备份由系统择机执行，不保证锁屏持续运行。").font(.footnote)
@@ -638,7 +640,8 @@ private struct AlbumHome: View {
             confirm = false
             Task { await b.start(todo, filter: filter) }
           }.disabled(
-            !b.access || inspecting != nil || b.checking || short || todo.isEmpty || target.isEmpty
+            !b.wifiReady || !b.access || inspecting != nil || b.checking || short || todo.isEmpty
+              || target.isEmpty
               || target != b.pin
               || (b.free ?? 0) <= 0
               || b.running

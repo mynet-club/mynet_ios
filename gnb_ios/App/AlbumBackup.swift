@@ -126,8 +126,7 @@ actor AlbumTransfer {
     func validate() throws {
       try Task.checkCancellation()
       let p = monitor.currentPath
-      guard p.status == .satisfied, !p.isConstrained,
-        policy.cellular || (!p.isExpensive && !p.usesInterfaceType(.cellular))
+      guard policy.allows(p)
       else { throw AlbumError.network }
       guard item.asset() != nil else { throw AlbumError.permission }
     }
@@ -181,6 +180,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
   static let taskID = "club.mynet.gnb.album"
   let store = AlbumStore.shared
   let monitor = NWPathMonitor()
+  @Published var wifiReady = false
   @Published var message = "手动选择 · 自动备份未开启"
   @Published var dest: Destination?
   @Published var free: Int64?
@@ -250,6 +250,17 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     activeCollection = nil
   }
   func register() {
+    monitor.pathUpdateHandler = { [weak self] path in
+      let allowed = AlbumPolicy().allows(path)
+      Task { @MainActor in
+        guard let self = self else { return }
+        self.wifiReady = allowed
+        if !allowed && self.running {
+          self.work?.cancel()
+          self.message = "等待非计费 Wi-Fi，已保存进度"
+        }
+      }
+    }
     monitor.start(queue: DispatchQueue(label: "club.mynet.album.network"))
     UIDevice.current.isBatteryMonitoringEnabled = true
     enabled = UserDefaults.standard.string(forKey: autoKey) != nil
@@ -379,7 +390,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     }
     guard !Task.isCancelled, key == pin else { return }
     if running { return }
-    let capacity = try? await client.check(d, []).0
+    let capacity = policy.allows(monitor.currentPath) ? try? await client.check(d, []).0 : nil
     guard !Task.isCancelled, key == pin else { return }
     free = capacity
     if !opened || !access || running {
@@ -406,6 +417,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     var page = [String: AlbumReceipt]()
     func verify() async throws {
       let hashes = Array(Set(page.values.flatMap(\.hashes)))
+      guard policy.allows(monitor.currentPath) else { throw AlbumError.network }
       let (_, states) = try await client.check(d, hashes)
       try Task.checkCancellation()
       guard key == pin, !running else { throw AlbumError.changed }
@@ -444,7 +456,8 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     work?.cancel()
   }
   func enable(_ q: AlbumQuery) async {
-    guard let d = dest, access, free != nil, !scanning, !running else { return }
+    guard policy.allows(monitor.currentPath), let d = dest, access, free != nil, !scanning, !running
+    else { return }
     var p = policy
     p.pin = d.pin
     p.approval = UUID().uuidString
@@ -553,7 +566,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
     running = true
     let t = Task { @MainActor in
       do { return try await action() } catch AlbumError.network {
-        message = "等待符合策略的网络或充电"
+        message = "等待非计费 Wi-Fi 或充电"
       } catch AlbumError.space { message = "空间不足，请释放空间后继续" } catch AlbumError.permission {
         message = "访问范围或照片版本改变，请重新选择"
       } catch AlbumError.changed { message = "设备或账号改变，已暂停" } catch {
@@ -562,6 +575,19 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
       return false
     }
     work = t
+    // A foreground transfer may finish its current work during the short
+    // background grace period. BGProcessingTask has its own expiration handler.
+    var lease = UIBackgroundTaskIdentifier.invalid
+    if backgroundToken == nil {
+      lease = UIApplication.shared.beginBackgroundTask(withName: "AlbumBackup") {
+        t.cancel()
+        if lease != .invalid {
+          UIApplication.shared.endBackgroundTask(lease)
+          lease = .invalid
+        }
+      }
+    }
+    defer { if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) } }
     let ok = await t.value
     if t.isCancelled && manualPause, var pending = job, pending.automatic {
       pending.automatic = false
@@ -596,8 +622,7 @@ final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserve
         throw AlbumError.changed
       }
       let path = monitor.currentPath
-      guard path.status == .satisfied, !path.isConstrained,
-        b.policy.cellular || (!path.isExpensive && !path.usesInterfaceType(.cellular))
+      guard b.policy.allows(path)
       else { throw AlbumError.network }
       try Task.checkCancellation()
       let currentAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
