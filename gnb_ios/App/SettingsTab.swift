@@ -60,9 +60,9 @@ struct SettingsTab: View {
         ScrollView {
             VStack(spacing: 12) {
                 VStack(spacing: 0) {
-                    SettingsMenuRow(title: "文件快传与相册备份", subtitle: "好友收发 · 备份所选照片和视频") { showTransfer = true }
+                    SettingsMenuRow(title: "文件快传", subtitle: "好友收发 · 设备配对") { showTransfer = true }
                     DividerLine()
-                    AlbumSettings()
+                    AlbumSettings(model:model)
                     DividerLine()
                     SettingsMenuRow(title: "帐号配置", subtitle: authSummary) { model.switchSettingsSubTab(0) }
                     DividerLine()
@@ -136,7 +136,7 @@ struct SettingsTab: View {
     }
 }
 
-private struct TransferPanel: UIViewRepresentable {
+struct TransferPanel: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {

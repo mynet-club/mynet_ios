@@ -47,7 +47,7 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../native"
         LIBRARY_SEARCH_PATHS:
-          - "$(PROJECT_DIR)/../dist/ios-arm64"
+          - "$(MYNET_NATIVE_DIR)"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
           - "$(PROJECT_DIR)/../dist/ios-sim-$(CURRENT_ARCH)"
         OTHER_LDFLAGS:
@@ -84,7 +84,7 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(PROJECT_DIR)/../native"
         LIBRARY_SEARCH_PATHS:
-          - "$(PROJECT_DIR)/../dist/ios-arm64"
+          - "$(MYNET_NATIVE_DIR)"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
           - "$(PROJECT_DIR)/../dist/ios-sim-$(CURRENT_ARCH)"
         OTHER_LDFLAGS:

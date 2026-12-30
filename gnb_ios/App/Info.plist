@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>NSPhotoLibraryUsageDescription</key>
-    <string>仅在开启相册自动备份后读取照片和视频，发送到你确认的同账号设备。</string>
+    <string>在本机筛选你允许访问的照片和视频，仅备份到你确认的同账号设备。</string>
     <key>UIBackgroundModes</key>
     <array><string>processing</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>

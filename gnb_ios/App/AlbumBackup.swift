@@ -5,221 +5,643 @@ import Network
 import Photos
 import SwiftUI
 
-private func albumDigest(_ value: String) -> String {
-    SHA256.hash(data: Data(value.utf8)).map { String(format:"%02x",$0) }.joined()
+final class AlbumClient: NSObject, URLSessionTaskDelegate {
+  lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+  func close() { session.invalidateAndCancel() }
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(nil)
+  }
+  func call(_ op: String, _ body: [String: Any] = [:]) async throws -> Any {
+    // A restarted PacketTunnel can take a few seconds to regain its route.
+    // Never retry an enqueue, device selection or a change of trust.
+    guard ["open", "identity", "photo-check", "photo-status"].contains(op) else {
+      return try await request(op, body)
+    }
+    do { return try await request(op, body) } catch {
+      try Task.checkCancellation()
+      if case AlbumError.changed = error { throw error }
+      try await Task.sleep(nanoseconds: 1_500_000_000)
+      return try await request(op, body)
+    }
+  }
+  private func request(_ op: String, _ body: [String: Any]) async throws -> Any {
+    guard let url = URL(string: LocalApiClient.baseURL + "/api/v1/xfer/" + op) else {
+      throw AlbumError.disconnected
+    }
+    var request = URLRequest(url: url, timeoutInterval: 60)
+    if op != "open" {
+      request.httpMethod = "POST"
+      request.setValue("1", forHTTPHeaderField: "X-MyNet-Xfer")
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    let (data, response) = try await session.data(for: request)
+    let code = (response as? HTTPURLResponse)?.statusCode
+    if op == "open", code == 303 { return true }
+    if code == 401 || code == 403 { throw AlbumError.changed }
+    guard code == 200, let env = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let result = env["data"]
+    else { throw AlbumError.disconnected }
+    return result
+  }
+  func destination() async throws -> Destination {
+    _ = try await call("open")
+    guard let identity = try await call("identity") as? [String: Any],
+      let id = identity["storage_id"] as? String, id.count == 64, id.allSatisfy({ $0.isHexDigit })
+    else { throw AlbumError.disconnected }
+    let root = AppGroupPaths.homeURL.appendingPathComponent("var/xfer/" + id)
+    let raw = try Data(contentsOf: root.appendingPathComponent("last-photo-target.json"))
+    let target = try JSONDecoder().decode([String: String].self, from: raw)
+    guard let node = target["node"], let cert = target["cert"], cert.count == 64 else {
+      throw AlbumError.unavailable
+    }
+    return Destination(root: root, node: node, cert: cert)
+  }
+  func send(_ dest: Destination, ids: [String], policy: AlbumPolicy, monitor: NWPathMonitor)
+    async throws
+  {
+    guard policy.allows(monitor.currentPath) else { throw AlbumError.network }
+    guard
+      let id = try await call("photo-repair", ["node": dest.node, "cert": dest.cert, "files": ids])
+        as? String
+    else { throw AlbumError.disconnected }
+    do {
+      while true {
+        try Task.checkCancellation()
+        guard policy.allows(monitor.currentPath) else { throw AlbumError.network }
+        guard let status = try await call("photo-status", ["id": id]) as? [String: Any] else {
+          throw AlbumError.disconnected
+        }
+        switch status["state"] as? String {
+        case "completed":
+          guard
+            (status["committed_assets"] as? Int ?? 0)
+              + (status["skipped_already_committed"] as? Int ?? 0) == ids.count
+          else { throw AlbumError.unavailable }
+          return
+        case "failed", "cancelled", "paused": throw AlbumError.disconnected
+        default: try await Task.sleep(nanoseconds: 750_000_000)
+        }
+      }
+    } catch {
+      let cleanup = Task { try? await self.call("photo-cancel", ["id": id]) }
+      _ = await cleanup.value
+      throw error
+    }
+  }
 }
 
-private enum AlbumError: Error { case disconnected, permission, changed, unavailable }
-
-private struct Destination {
-    let root: URL
-    let node: String
-    let cert: String
-    var pin: String { albumDigest(root.lastPathComponent + "/" + node + "/" + cert) }
+extension AlbumClient {
+  func check(_ dest: Destination, _ hashes: [String]) async throws -> (Int64, [Bool]) {
+    guard try await destination().pin == dest.pin else { throw AlbumError.changed }
+    guard
+      let reply = try await call(
+        "photo-check", ["node": dest.node, "cert": dest.cert, "files": hashes]) as? [String: Any],
+      let free = reply["available"] as? Int64, let flags = reply["present"] as? [Bool],
+      flags.count == hashes.count
+    else { throw AlbumError.disconnected }
+    return (free, flags)
+  }
 }
 
-private final class AlbumClient: NSObject, URLSessionTaskDelegate {
-    private lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-    func close() { session.invalidateAndCancel() }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
+actor AlbumTransfer {
+  static let shared = AlbumTransfer()
+  func inspect(_ item: AlbumItem, policy: AlbumPolicy, monitor: NWPathMonitor) async throws
+    -> [AlbumResource]
+  {
+    var manifest = [AlbumResource]()
+    for resource in try item.resources(policy) {
+      manifest.append(
+        try await AlbumReader().read(resource, file: nil, policy: policy, monitor: monitor))
     }
-    private func call(_ op: String, _ body: [String:Any] = [:]) async throws -> Any {
-        guard let url=URL(string:LocalApiClient.baseURL + "/api/v1/xfer/" + op) else { throw AlbumError.disconnected }
-        var request=URLRequest(url:url,timeoutInterval:60)
-        if op != "open" {
-            request.httpMethod="POST"
-            request.setValue("1",forHTTPHeaderField:"X-MyNet-Xfer")
-            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
-            request.httpBody=try JSONSerialization.data(withJSONObject:body)
+    return manifest
+  }
+  func transfer(
+    _ item: AlbumItem, _ policy: AlbumPolicy, _ dest: Destination, _ monitor: NWPathMonitor
+  ) async throws -> AlbumReceipt {
+    func validate() throws {
+      try Task.checkCancellation()
+      let p = monitor.currentPath
+      guard p.status == .satisfied, !p.isConstrained,
+        policy.cellular || (!p.isExpensive && !p.usesInterfaceType(.cellular))
+      else { throw AlbumError.network }
+      guard item.asset() != nil else { throw AlbumError.permission }
+    }
+    try validate()
+    let resources = try item.resources(policy)
+    var manifest = [AlbumResource]()
+    let client = AlbumClient()
+    defer { client.close() }
+    var hashes = [String]()
+    var bytes: Int64 = 0
+    for resource in resources {
+      try validate()
+      let id = albumDigest(UUID().uuidString)
+      let dir = dest.root.appendingPathComponent("out/" + id)
+      let fm = FileManager.default
+      try fm.createDirectory(
+        at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      var submitted = false
+      defer { if !submitted { try? fm.removeItem(at: dir) } }
+      let name = (resource.originalFilename as NSString).lastPathComponent
+      guard !name.isEmpty, name != ".", name != ".." else { throw AlbumError.unavailable }
+      let file = dir.appendingPathComponent(name)
+      let entry = try await AlbumReader().read(
+        resource, file: file, policy: policy, monitor: monitor)
+      manifest.append(entry)
+      let digest = entry.digest
+      let size = entry.size
+      if hashes.contains(digest) { continue }
+      try validate()
+      let (free, flags) = try await client.check(dest, [digest])
+      if !flags[0] {
+        guard free >= size else { throw AlbumError.space }
+        try validate()
+        submitted = true
+        try await client.send(dest, ids: [id], policy: policy, monitor: monitor)
+        submitted = false
+        guard try await client.check(dest, [digest]).1 == [true] else {
+          throw AlbumError.unavailable
         }
-        let (data,response)=try await session.data(for:request)
-        let code=(response as? HTTPURLResponse)?.statusCode
-        if op=="open",code==303 {return true}
-        guard code==200,let env=try JSONSerialization.jsonObject(with:data) as? [String:Any],
-              let result=env["data"] else {throw AlbumError.disconnected}
-        return result
+      }
+      hashes.append(digest)
+      bytes += size
     }
-    func destination() async throws -> Destination {
-        _ = try await call("open")
-        guard let identity=try await call("identity") as? [String:Any],
-              let id=identity["storage_id"] as? String,id.count==64,id.allSatisfy({$0.isHexDigit}) else {throw AlbumError.disconnected}
-        let root=AppGroupPaths.homeURL.appendingPathComponent("var/xfer/"+id)
-        let raw=try Data(contentsOf:root.appendingPathComponent("last-photo-target.json"))
-        let target=try JSONDecoder().decode([String:String].self,from:raw)
-        guard let node=target["node"],let cert=target["cert"],cert.count==64 else {throw AlbumError.unavailable}
-        return Destination(root:root,node:node,cert:cert)
-    }
-    func send(_ dest:Destination, ids:[String]) async throws {
-        guard let id=try await call("photo-send",["node":dest.node,"cert":dest.cert,"files":ids]) as? String else {throw AlbumError.disconnected}
-        while true {
-            try Task.checkCancellation()
-            guard let status=try await call("photo-status",["id":id]) as? [String:Any] else {throw AlbumError.disconnected}
-            switch status["state"] as? String {
-            case "completed":
-                guard (status["committed_assets"] as? Int ?? 0)+(status["skipped_already_committed"] as? Int ?? 0) == ids.count else {throw AlbumError.unavailable}
-                return
-            case "failed","cancelled","paused":throw AlbumError.disconnected
-            default:try await Task.sleep(nanoseconds:750_000_000)
-            }
-        }
-    }
+    return AlbumReceipt(hashes: hashes, bytes: bytes, time: Date(), resources: manifest)
+  }
 }
 
 @MainActor
-final class AlbumBackup: ObservableObject {
-    static let shared = AlbumBackup()
-    static let taskID = "club.mynet.gnb.album"
-    private let defaults=UserDefaults.standard
-    private let key="mynet.backup.pin"
-    private var work: Task<Bool,Never>?
-    @Published private(set) var enabled=UserDefaults.standard.string(forKey:"mynet.backup.pin") != nil
-    @Published var message=UserDefaults.standard.string(forKey:"mynet.backup.message") ?? "仅手动选择"
-    @Published var candidate: String?
-    private var pendingPin: String?
-    private func status(_ text:String){message=text;defaults.set(text,forKey:"mynet.backup.message")}
-    func register(){
-        BGTaskScheduler.shared.register(forTaskWithIdentifier:Self.taskID,using:.main) { task in
-            Task { @MainActor in
-                let service=AlbumBackup.shared
-                service.schedule()
-                task.expirationHandler={ Task { @MainActor in service.work?.cancel() } }
-                let result=await service.run()
-                task.setTaskCompleted(success:result)
-            }
-        }
-        schedule()
-    }
-    private func schedule(){
-        guard enabled else{return}
-        let req=BGProcessingTaskRequest(identifier:Self.taskID)
-        req.requiresNetworkConnectivity=true
-        req.requiresExternalPower=true
-        req.earliestBeginDate=Date(timeIntervalSinceNow:15*60)
-        do {try BGTaskScheduler.shared.submit(req)}
-        catch {status("系统未安排后台任务，请检查后台刷新设置")}
-    }
-    func configure() async {
-        if enabled {
-            defaults.removeObject(forKey:key)
-            enabled=false
-            work?.cancel()
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:Self.taskID)
-            status("已关闭 · 仅手动选择")
-            return
-        }
-        let client=AlbumClient();defer{client.close()}
-        do {
-            let dest=try await client.destination()
-            pendingPin=dest.pin
-            candidate=dest.node
-        } catch { status("请先连接组网并成功手动备份一张照片") }
-    }
-    func authorize() async {
-        guard let pin=pendingPin else{return}
-        pendingPin=nil
-        guard await PHPhotoLibrary.requestAuthorization(for:.readWrite) == .authorized else {
-            status("未授予完整访问，自动备份保持关闭");return
-        }
-        defaults.set(pin,forKey:key)
-        enabled=true
-        status("已开启 · 等待非计费网络")
-        schedule()
-        _=await run()
-    }
-    func run() async -> Bool {
-        guard enabled,let pin=defaults.string(forKey:key) else{return false}
-        if let work=work{return await work.value}
-        let job=Task.detached(priority:.utility){ () -> Bool in
-            do {
-                let n=try await Self.scan(pin)
-                await MainActor.run {if self.enabled {self.status("最近扫描完成 · 处理 "+String(n)+" 项")}}
-                return true
-            } catch {
-                await MainActor.run {if self.enabled {self.status("等待重试 · 请检查授权、网络及接收设备")}}
-                return false
-            }
-        }
-        work=job
-        let result=await job.value
-        work=nil
-        return result
-    }
-    private nonisolated static func scan(_ pin:String) async throws -> Int {
-        let monitor=NWPathMonitor()
-        monitor.start(queue:DispatchQueue(label:"club.mynet.album.path"))
-        defer {monitor.cancel()}
-        try await Task.sleep(nanoseconds:600_000_000)
-        func check() throws {
-            try Task.checkCancellation()
-            let path=monitor.currentPath
-            guard path.status == .satisfied,!path.isExpensive,!path.isConstrained,
-                  UserDefaults.standard.string(forKey:"mynet.backup.pin")==pin,
-                  PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized else {throw AlbumError.permission}
-        }
-        try check()
-        let client=AlbumClient();defer{client.close()}
-        let dest=try await client.destination()
-        guard dest.pin==pin else{throw AlbumError.changed}
-        let options=PHFetchOptions()
-        options.predicate=NSPredicate(format:"mediaType == %d OR mediaType == %d",PHAssetMediaType.image.rawValue,PHAssetMediaType.video.rawValue)
-        options.includeHiddenAssets=false
-        let assets=PHAsset.fetchAssets(with:options)
-        let fm=FileManager.default
-        let ledger=dest.root.appendingPathComponent("album-ledger/"+pin)
-        try fm.createDirectory(at:ledger,withIntermediateDirectories:true)
-        var count=0
-        var deferred=false
-        for index in 0..<assets.count {
-            try check()
-            let asset=assets.object(at:index)
-            let stamp=albumDigest(asset.localIdentifier+"/"+String(asset.modificationDate?.timeIntervalSince1970 ?? 0))
-            let marker=ledger.appendingPathComponent(stamp)
-            if fm.fileExists(atPath:marker.path){continue}
-            let resources=PHAssetResource.assetResources(for:asset).filter { [.photo,.video,.pairedVideo].contains($0.type) }
-            if resources.isEmpty {continue}
-            var ids=[String]()
-            var submitted=false
-            defer {
-                if !submitted {for id in ids {try? fm.removeItem(at:dest.root.appendingPathComponent("out/"+id))}}
-            }
-            do {
-                for resource in resources {
-                    try check()
-                    let id=albumDigest(UUID().uuidString)
-                    let dir=dest.root.appendingPathComponent("out/"+id)
-                    try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
-                    ids.append(id)
-                    let name=(resource.originalFilename as NSString).lastPathComponent
-                    guard !name.isEmpty,name != ".",name != ".." else{throw AlbumError.unavailable}
-                    let opts=PHAssetResourceRequestOptions()
-                    opts.isNetworkAccessAllowed=false
-                    try await PHAssetResourceManager.default().writeData(for:resource,toFile:dir.appendingPathComponent(name),options:opts)
-                }
-            } catch {deferred=true;continue}
-            try check()
-            submitted=true
-            try await client.send(dest,ids:ids)
-            submitted=false
-            try Data().write(to:marker,options:.atomic)
-            count+=1
-        }
-        if deferred {throw AlbumError.unavailable}
-        return count
-    }
-}
+final class AlbumBackup: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
+  static let shared = AlbumBackup()
+  static let taskID = "club.mynet.gnb.album"
+  let store = AlbumStore.shared
+  let monitor = NWPathMonitor()
+  @Published var message = "手动选择 · 自动备份未开启"
+  @Published var dest: Destination?
+  @Published var free: Int64?
+  @Published var items = [AlbumItem]()
+  @Published var receipts = [String: AlbumReceipt]()
+  @Published var verified = Set<String>()
+  @Published var throughput = ""
+  func known(_ item: AlbumItem) -> Bool {
+    verified.contains(item.stamp)
+      || (!policy.pairs && item.live && verified.contains(item.stamp + ".still"))
+  }
+  var completedCount: Int { items.lazy.filter { self.known($0) }.count }
+  var missingCount: Int {
+    items.lazy.filter { !self.known($0) && self.missing.contains($0.stamp) }.count
+  }
 
-struct AlbumSettings: View {
-    @ObservedObject private var backup=AlbumBackup.shared
-    var body:some View {
-        SettingsMenuRow(title:backup.enabled ? "关闭相册自动备份" : "开启相册自动备份",subtitle:backup.message) {
-            Task {await backup.configure()}
-        }
-        .alert("自动备份全部本机照片和视频？",isPresented:Binding(get:{backup.candidate != nil},set:{if !$0 {backup.candidate=nil}})){
-            Button("继续授权"){Task{await backup.authorize()}}
-            Button("取消",role:.cancel){}
-        } message:{
-            Text("接收设备："+(backup.candidate ?? "")+"。仅使用非计费网络，首次扫描本机相册，之后增量备份。系统择机在充电时后台执行。不会删除原件或下载云端原片。")
-        }
+  @Published var history = [String]()
+  @Published var job: AlbumJob?
+  @Published var running = false
+  @Published var scanning = false
+  @Published var enabled = false
+  @Published var auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+  @Published var albums = [String: String]()
+  @Published var policy = AlbumPolicy()
+  var work: Task<Bool, Never>?
+  var manualPause = false
+  func pause() {
+    manualPause = true
+    work?.cancel()
+  }
+  var indexTask: Task<Void, Never>?
+  var observing = false
+  @Published var opened = false
+  var access: Bool { auth == .limited || auth == .authorized }
+  var pin: String { dest?.pin ?? "" }
+  var autoKey = "album.auto.v2"
+  @Published var activeCollection: String?
+  @Published var lastCheck: Date?
+  @Published var targetName = ""
+  @Published var management = ""
+  @Published var missing = Set<String>()
+  @Published var checking = false
+  func identify(_ d: Destination) async {
+    let identity = await LocalApiClient.getIdentity().data
+    guard let user = identity?["user_id"], let tenant = identity?["tenant_id"],
+      let rows = await LocalApiClient.getCloudNodes().data?["nodes"] as? [[String: Any]],
+      !Task.isCancelled, pin == d.pin
+    else { return }
+    for row in rows {
+      guard let id = row["node_id"], String(describing: id) == d.node,
+        let owner = row["user_id"], String(describing: owner) == String(describing: user)
+      else { continue }
+      if let t = row["tenant_id"], String(describing: t) != String(describing: tenant) { continue }
+      targetName = row["node_name"] as? String ?? ""
+      management = row["device_status"] as? String ?? ""
     }
+  }
+  func forgetView() {
+    opened = false
+    indexTask?.cancel()
+    if observing {
+      PHPhotoLibrary.shared().unregisterChangeObserver(self)
+      observing = false
+    }
+    items = []
+    albums = [:]
+    activeCollection = nil
+  }
+  func register() {
+    monitor.start(queue: DispatchQueue(label: "club.mynet.album.network"))
+    UIDevice.current.isBatteryMonitoringEnabled = true
+    enabled = UserDefaults.standard.string(forKey: autoKey) != nil
+    if !enabled && UserDefaults.standard.string(forKey: "mynet.backup.pin") != nil {
+      message = "旧自动备份已暂停，请重新确认范围"
+    }
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskID, using: .main) { task in
+      Task { @MainActor in
+        let service = AlbumBackup.shared
+        task.expirationHandler = { Task { @MainActor in service.work?.cancel() } }
+        let ok = await service.run()
+        task.setTaskCompleted(success: ok)
+        service.schedule()
+      }
+    }
+    schedule()
+  }
+  func schedule() {
+    guard enabled else { return }
+    let req = BGProcessingTaskRequest(identifier: Self.taskID)
+    req.requiresNetworkConnectivity = true
+    req.requiresExternalPower = policy.power
+    req.earliestBeginDate = Date(timeIntervalSinceNow: 900)
+    do { try BGTaskScheduler.shared.submit(req) } catch { message = "系统未安排后台任务，请检查后台刷新" }
+  }
+  nonisolated func photoLibraryDidChange(_ change: PHChange) {
+    Task { @MainActor in self.reload() }
+  }
+  func reload() {
+    auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    indexTask?.cancel()
+    if auth == .limited {
+      items = []
+      albums = [:]
+    }
+    if !access {
+      work?.cancel()
+      items = []
+      albums = [:]
+      receipts = [:]
+      verified = []
+      job = nil
+      if auth == .denied || auth == .restricted {
+        disable()
+        Task { try? await store.clear() }
+      }
+    }
+    indexTask = Task { await load() }
+  }
+  func load() async {
+    let client = AlbumClient()
+    defer { client.close() }
+    async let target = client.destination()
+    checking = true
+    defer {
+      if !Task.isCancelled {
+        checking = false
+        scanning = false
+      }
+    }
+    if opened && access {
+      verified = []
+      missing = []
+      if !observing {
+        PHPhotoLibrary.shared().register(self)
+        observing = true
+      }
+      scanning = true
+
+      var names = [String: String]()
+      PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        .enumerateObjects { a, _, _ in names[a.localIdentifier] = a.localizedTitle ?? "相簿" }
+      albums = names
+      do {
+        items = try await store.scan(activeCollection) { batch in
+          if !Task.isCancelled { self.items = batch }
+        }
+      } catch {
+        if !Task.isCancelled {
+          items = []
+          message = "所选相簿不可用"
+        }
+        return
+      }
+    }
+    if !Task.isCancelled { scanning = false }
+    let next = try? await target
+    if Task.isCancelled { return }
+    if next?.pin != dest?.pin {
+      if !running {
+        receipts = [:]
+        job = nil
+        policy = AlbumPolicy()
+      }
+      free = nil
+      verified = []
+      history = []
+      lastCheck = nil
+      missing = []
+      targetName = ""
+      management = ""
+    }
+    dest = next
+    guard let d = next else {
+      message = "请连接组网，并在文件快传中确认接收设备"
+      return
+    }
+    let key = d.pin
+    await identify(d)
+    guard !Task.isCancelled, pin == key else { return }
+    if enabled && UserDefaults.standard.string(forKey: autoKey) != key {
+      disable()
+      message = "设备或账号变化，请重新确认"
+    }
+    if !running && access {
+      history = (try? await store.read(key + "history", [String].self)) ?? []
+      job = try? await store.resume(key)
+      if enabled, let saved = try? await store.read(key + "policy", AlbumPolicy.self) {
+        policy = saved
+      }
+    }
+    guard !Task.isCancelled, key == pin else { return }
+    if running { return }
+    let capacity = try? await client.check(d, []).0
+    guard !Task.isCancelled, key == pin else { return }
+    free = capacity
+    if !opened || !access || running {
+      if !running && free == nil { message = "接收端未响应，请确认设备在线并已配对" }
+      return
+    }
+    lastCheck = try? await store.read(key + "last", Date.self)
+    let visible = Set(items.map(\.stamp))
+    if activeCollection == nil {
+      do { try await store.synchronize(key, items) } catch {
+        if !Task.isCancelled { message = "本机索引不可用，请检查存储空间" }
+        return
+      }
+    }
+    let cached = (try? await store.receipts(key, visible: visible)) ?? [:]
+    guard !Task.isCancelled, key == pin, !running else { return }
+    receipts = cached
+    verified = []
+    missing = []
+    scanning = false
+    let candidates = receipts.filter {
+      visible.contains(String($0.key.prefix(64))) && !$0.value.hashes.isEmpty
+    }
+    var page = [String: AlbumReceipt]()
+    func verify() async throws {
+      let hashes = Array(Set(page.values.flatMap(\.hashes)))
+      let (_, states) = try await client.check(d, hashes)
+      try Task.checkCancellation()
+      guard key == pin, !running else { throw AlbumError.changed }
+      let present = Set(zip(hashes, states).compactMap { $0.1 ? $0.0 : nil })
+      for (stamp, r) in page {
+        if present.isSuperset(of: r.hashes) {
+          verified.insert(stamp)
+        } else {
+          missing.insert(String(stamp.prefix(64)))
+        }
+      }
+      page.removeAll()
+    }
+    if free != nil {
+      do {
+        for (stamp, r) in candidates {
+          if page.values.reduce(0, { $0 + $1.hashes.count }) + r.hashes.count > 32 {
+            try await verify()
+          }
+          page[stamp] = r
+        }
+        if !page.isEmpty { try await verify() }
+        lastCheck = Date()
+        try await store.put(key + "last", lastCheck)
+      } catch { if !Task.isCancelled && !running { free = nil } }
+    }
+    if !running && !Task.isCancelled {
+      message = free == nil ? "接收端待核对，请检查连接或更新接收端" : "已核对 \(completedCount) 项 · 可见 \(items.count) 项"
+    }
+  }
+  func disable() {
+    message = "自动备份已关闭"
+    enabled = false
+    UserDefaults.standard.removeObject(forKey: autoKey)
+    BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskID)
+    work?.cancel()
+  }
+  func enable(_ q: AlbumQuery) async {
+    guard let d = dest, access, free != nil, !scanning, !running else { return }
+    var p = policy
+    p.pin = d.pin
+    p.approval = UUID().uuidString
+    p.filter = q
+    p.filter.collection = activeCollection
+    p.limited = auth == .limited ? Set(items.map(\.id)) : nil
+    do { try await store.put(d.pin + "policy", p) } catch {
+      message = "无法保存策略"
+      return
+    }
+    UserDefaults.standard.set(d.pin, forKey: autoKey)
+    enabled = true
+    policy = p
+    message = "已开启 · 等待系统调度"
+    schedule()
+  }
+  func run() async -> Bool {
+    if auth != PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+      reload()
+      return false
+    }
+    if opened && !running {
+      reload()
+      return false
+    }
+    guard enabled, !running, let key = UserDefaults.standard.string(forKey: autoKey) else {
+      return false
+    }
+    return await launch {
+      let client = AlbumClient()
+      defer { client.close() }
+      let d = try await client.destination()
+      guard d.pin == key, let p = try await self.store.read(key + "policy", AlbumPolicy.self),
+        p.pin == key
+      else {
+        self.disable()
+        throw AlbumError.changed
+      }
+      let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+      guard auth == .authorized || (auth == .limited && p.limited != nil) else {
+        self.disable()
+        throw AlbumError.permission
+      }
+      guard p.allows(self.monitor.currentPath),
+        !p.power || [.charging, .full].contains(UIDevice.current.batteryState)
+      else { throw AlbumError.network }
+      self.policy = p
+      self.dest = d
+      self.receipts = try await self.store.receipts(key)
+      self.history = try await self.store.read(key + "history", [String].self) ?? []
+      if let pending = try await self.store.resume(key) {
+        if pending.automatic && pending.policy.pin == key && pending.policy.approval == p.approval
+          && !pending.items.isEmpty
+        {
+          return try await self.process(pending, d)
+        }
+        self.job = pending
+        self.message = "有未完成任务，请先继续或取消"
+        return false
+      }
+      let list = try await self.store.scan(p.filter.collection) { _ in }
+      let selected = list.filter {
+        p.limited?.contains($0.id) != false && $0.matches(p.filter, known: false)
+      }
+      if selected.isEmpty { return true }
+      return try await self.process(
+        AlbumJob(automatic: true, policy: p, items: selected, total: selected.count), d)
+    }
+  }
+  func start(_ list: [AlbumItem], resume: Bool = false, filter: AlbumQuery = AlbumQuery()) async {
+    guard let d = dest, !running, access else { return }
+    indexTask?.cancel()
+    checking = false
+    scanning = false
+    var p = policy
+    p.pin = d.pin
+    p.filter = filter
+    p.filter.collection = activeCollection
+    let next = resume ? job : AlbumJob(policy: p, items: list, total: list.count)
+    guard var batch = next, batch.policy.pin == d.pin else { return }
+    if resume {
+      batch.automatic = false
+      batch.retries += 1
+    }
+    if batch.items.isEmpty {
+      batch.items = batch.failed
+      batch.failed = []
+    }
+    _ = await launch { try await self.process(batch, d) }
+  }
+  func launch(_ action: @escaping @MainActor () async throws -> Bool) async -> Bool {
+    guard !running else { return false }
+    manualPause = false
+    running = true
+    let t = Task { @MainActor in
+      do { return try await action() } catch AlbumError.network {
+        message = "等待符合策略的网络或充电"
+      } catch AlbumError.space { message = "空间不足，请释放空间后继续" } catch AlbumError.permission {
+        message = "访问范围或照片版本改变，请重新选择"
+      } catch AlbumError.changed { message = "设备或账号改变，已暂停" } catch {
+        message = Task.isCancelled ? "已暂停，可从当前项目继续" : "等待接收设备上线，请确认连接及配对"
+      }
+      return false
+    }
+    work = t
+    let ok = await t.value
+    if t.isCancelled && manualPause, var pending = job, pending.automatic {
+      pending.automatic = false
+      pending.task = UUID().uuidString
+      try? await store.put(pending.policy.pin + "job", pending)
+      job = pending
+    }
+    running = false
+    work = nil
+    return ok
+  }
+  func process(_ batch: AlbumJob, _ d: Destination) async throws -> Bool {
+    var b = batch
+    b.task = UUID().uuidString
+    let key = d.pin
+    let started = Date()
+    let initialBytes = batch.bytes
+    throughput = ""
+    defer { throughput = "" }
+    let client = AlbumClient()
+    defer { client.close() }
+    job = b
+    try await store.put(key + "job", b)
+    while let item = b.items.last {
+      if b.automatic && (!enabled || UserDefaults.standard.string(forKey: autoKey) != key) {
+        throw AlbumError.changed
+      }
+      let path = monitor.currentPath
+      guard path.status == .satisfied, !path.isConstrained,
+        b.policy.cellular || (!path.isExpensive && !path.usesInterfaceType(.cellular))
+      else { throw AlbumError.network }
+      try Task.checkCancellation()
+      let currentAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+      guard currentAuth == .authorized || currentAuth == .limited else {
+        throw AlbumError.permission
+      }
+      if b.policy.power && ![.charging, .full].contains(UIDevice.current.batteryState) {
+        throw AlbumError.network
+      }
+      let done = b.total - b.items.count - b.failed.count
+      message = "核对与备份 \(done)/\(b.total) · \(albumBytes(b.bytes))"
+      do {
+        guard item.asset() != nil else { throw AlbumError.permission }
+        let stamp = item.stamp + (item.live && !b.policy.pairs ? ".still" : "")
+        if let r = receipts[stamp], !r.hashes.isEmpty,
+          try await client.check(d, r.hashes).1.allSatisfy({ $0 })
+        {
+          verified.insert(stamp)
+        } else {
+          let r = try await AlbumTransfer.shared.transfer(item, b.policy, d, monitor)
+          receipts[stamp] = r
+          verified.insert(stamp)
+          b.bytes += r.bytes
+          try await store.receipt(key, stamp, r)
+        }
+      } catch AlbumError.unavailable { b.failed.append(item) } catch let error as NSError
+        where error.domain == PHPhotosErrorDomain
+      { b.failed.append(item) }
+      missing.remove(item.stamp)
+      b.items.removeLast()
+      if Date().timeIntervalSince(started) > 1 && b.bytes > initialBytes {
+        let rate = Double(b.bytes - initialBytes) / Date().timeIntervalSince(started)
+        throughput = "平均处理 " + albumBytes(Int64(rate)) + "/秒"
+        let size = b.items.compactMap { receipts[$0.stamp]?.bytes }
+        if size.count == b.items.count && !size.isEmpty && rate > 0 {
+          throughput += " · 预计剩余 " + String(Int(Double(size.reduce(0, +)) / rate)) + " 秒"
+        }
+      }
+      job = b
+      try Task.checkCancellation()
+      try await store.checkpoint(key, b)
+    }
+    message =
+      "已核对 \(b.total-b.failed.count)/\(b.total) · \(albumBytes(b.bytes))"
+      + (b.failed.isEmpty ? "" : " · \(b.failed.count) 项原件不可用或核对失败")
+    let summary =
+      b.policy.filter.summary + " · " + message
+      + (b.retries > 0 ? " · 重试 " + String(b.retries) + " 次" : "")
+    history = Array(([Date().formatted() + " " + summary] + history).prefix(50))
+    try await store.put(key + "history", history)
+    if b.failed.isEmpty {
+      try await store.endJob(key)
+      job = nil
+    }
+    return b.failed.isEmpty
+  }
+  func cancel() async {
+    let key = pin
+    work?.cancel()
+    _ = await work?.value
+    do { try await store.endJob(key) } catch {
+      message = "取消记录未能保存"
+      return
+    }
+    job = nil
+    message = "已取消，保留已提交文件"
+  }
+}
+func albumBytes(_ n: Int64) -> String {
+  ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
 }

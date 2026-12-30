@@ -1,0 +1,44 @@
+import Foundation
+
+@main struct AlbumStoreTest {
+  static func main() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let db = AlbumStore(directory: dir)
+    let list = try (0..<10000).map { n in
+      let json: [String: Any] = [
+        "id": String(n), "stamp": albumDigest(String(n)), "version": 1, "video": false,
+        "screen": false, "recording": false, "live": false, "favorite": false,
+      ]
+      return try JSONDecoder().decode(
+        AlbumItem.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+    let start = Date()
+    try await db.synchronize("A", list)
+    let incremental = Date()
+    try await db.synchronize("A", Array(list.dropFirst()))
+    print(
+      "10k metadata index", incremental.timeIntervalSince(start), "incremental",
+      Date().timeIntervalSince(incremental))
+    let first = list[0]
+    let r = AlbumReceipt(hashes: [albumDigest("image")], bytes: 10, time: Date())
+    try await db.receipt("A", first.stamp, r)
+    try await db.receipt("B", first.stamp, r)
+    try await db.synchronize("A", [])
+    let a = try await db.receipts("A")
+    let b = try await db.receipts("B")
+    precondition(a.isEmpty && b.count == 1)
+    var job = AlbumJob(policy: AlbumPolicy(), items: Array(list.prefix(3)), total: 3)
+    try await db.put("Ajob", job)
+    job.failed.append(job.items.removeLast())
+    job.bytes = 10
+    try await db.checkpoint("A", job)
+    let restart = AlbumStore(directory: dir)
+    let loaded = try await restart.resume("A")
+    precondition(loaded?.items.count == 2 && loaded?.failed.count == 1 && loaded?.bytes == 10)
+    try await restart.endJob("A")
+    let pending = try await db.resume("A")
+    precondition(pending == nil)
+    print("receipt isolation, permission pruning and resume passed")
+  }
+}
