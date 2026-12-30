@@ -6,6 +6,7 @@ struct GnbIosApp: App {
     @Environment(\.scenePhase) private var phase
 
     init() {
+        AlbumBackup.shared.register()
         UITextView.appearance().backgroundColor = .clear
     }
 
@@ -17,6 +18,7 @@ struct GnbIosApp: App {
             switch next {
             case .background: MynetAgentSetBackground(1)
             case .active: MynetAgentSetBackground(0)
+                Task { _ = await AlbumBackup.shared.run() }
             default: break
             }
         }

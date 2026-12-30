@@ -62,6 +62,8 @@ struct SettingsTab: View {
                 VStack(spacing: 0) {
                     SettingsMenuRow(title: "文件快传与相册备份", subtitle: "好友收发 · 备份所选照片和视频") { showTransfer = true }
                     DividerLine()
+                    AlbumSettings()
+                    DividerLine()
                     SettingsMenuRow(title: "帐号配置", subtitle: authSummary) { model.switchSettingsSubTab(0) }
                     DividerLine()
                     SettingsMenuRow(title: "节点配置", subtitle: bindSummary) { model.switchSettingsSubTab(1) }
@@ -135,8 +137,62 @@ struct SettingsTab: View {
 }
 
 private struct TransferPanel: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {
+        weak var view: WKWebView?
+        private var files: [ObjectIdentifier:URL] = [:]
+        private func local(_ url: URL?, path: String) -> Bool {
+            guard let url, let base = URL(string: LocalApiClient.baseURL) else { return false }
+            return url.scheme == base.scheme && url.host == base.host && url.port == base.port &&
+                url.user == nil && url.password == nil && url.path == "/api/v1/xfer/" + path
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            if local(url, path: "download") {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(local(url, path:"open") || local(url, path:"panel") ? .allow : .cancel)
+            }
+        }
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                      suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+            guard local(response.url, path:"download"), (response as? HTTPURLResponse)?.statusCode == 200,
+                  !suggestedFilename.isEmpty, ![".",".."].contains(suggestedFilename),
+                  !suggestedFilename.contains("/") else { completionHandler(nil); return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:false)
+                let file = dir.appendingPathComponent(suggestedFilename)
+                files[ObjectIdentifier(download)] = file
+                completionHandler(file)
+            } catch { completionHandler(nil) }
+        }
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            if let file = files.removeValue(forKey:ObjectIdentifier(download)) {
+                try? FileManager.default.removeItem(at:file.deletingLastPathComponent())
+            }
+        }
+        func downloadDidFinish(_ download: WKDownload) {
+            guard let file = files.removeValue(forKey:ObjectIdentifier(download)) else {return}
+            let cleanup = { try? FileManager.default.removeItem(at:file.deletingLastPathComponent()) }
+            guard let view, var presenter = view.window?.rootViewController else { _ = cleanup(); return }
+            while let child = presenter.presentedViewController { presenter = child }
+            let sheet = UIActivityViewController(activityItems:[file],applicationActivities:nil)
+            sheet.popoverPresentationController?.sourceView = view
+            sheet.popoverPresentationController?.sourceRect = CGRect(x:view.bounds.midX,y:view.bounds.midY,width:1,height:1)
+            sheet.completionWithItemsHandler = { _,_,_,_ in _ = cleanup() }
+            presenter.present(sheet,animated:true)
+        }
+    }
     func makeUIView(context: Context) -> WKWebView {
         let view = WKWebView()
+        context.coordinator.view = view
+        view.navigationDelegate = context.coordinator
         if let url = URL(string: LocalApiClient.baseURL + "/api/v1/xfer/open") {
             view.load(URLRequest(url: url))
         }
