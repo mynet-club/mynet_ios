@@ -14,11 +14,23 @@ struct PeerInfo: Identifiable, Equatable {
     var connectionStatus = ""
     var transport = ""
     var lanDirect = false
+    var pathBadgeCode: String {
+        guard online else { return "N" }
+        guard direct && transport != "utc_tcp" && connectionStatus != "relay" else { return "R" }
+        return lanDirect ? "L" : "D"
+    }
     var pathBadge: String {
-        guard online else { return "离线" }
-        guard direct && transport != "utc_tcp" && connectionStatus != "relay" else { return "中继" }
-        let label = lanDirect ? "LAN" : "直连"
-        return latencyMs > 0 ? "\(label) \(latencyMs)ms" : label
+        let code = pathBadgeCode
+        if code == "N" { return "N" }
+        return latencyMs > 0 ? "\(code) \(latencyMs)ms" : code
+    }
+    var pathFullLabel: String {
+        switch pathBadgeCode {
+        case "L": return "局域网直连"
+        case "D": return "普通直连"
+        case "R": return transport == "utc_tcp" ? "中继（UTC · TCP）" : "中继"
+        default: return "未连接"
+        }
     }
     var lanVerifiedAt: UInt64 = 0
     func isLANNeighbor(at now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> Bool {

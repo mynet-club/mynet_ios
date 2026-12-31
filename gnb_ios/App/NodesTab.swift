@@ -125,14 +125,17 @@ struct PeerRowCard: View {
         return ip
     }
 
-    private var badge: (text: String, fg: Color, bg: Color) {
-        if isSelf { return ("本机", Palette.blueDark, Palette.blueSoft2) }
-        if !online { return ("离线", Palette.textSecondary, Palette.slateSoft) }
-        if !peer.direct || peer.transport == "utc_tcp" || peer.connectionStatus == "relay" {
-            return (peer.pathBadge, Palette.amberDark, Palette.amberSoft)
+    private var badge: (text: String, fg: Color, bg: Color, a11y: String) {
+        if isSelf { return ("本机", Palette.blueDark, Palette.blueSoft2, "本机") }
+        let code = peer.pathBadgeCode
+        let a11yDelay = code != "N" && peer.latencyMs > 0 ? " \(peer.latencyMs)ms" : ""
+        let a11y = "\(peer.pathFullLabel)\(a11yDelay)"
+        switch code {
+        case "L": return (peer.pathBadge, Color(hex: "#2563EB"), Color(hex: "#DBEAFE"), a11y)
+        case "D": return (peer.pathBadge, Color(hex: "#15803D"), Color(hex: "#DCFCE7"), a11y)
+        case "R": return (peer.pathBadge, Color(hex: "#B45309"), Color(hex: "#FEF3C7"), a11y)
+        default:  return ("N", Color(hex: "#64748B"), Color(hex: "#E2E8F0"), a11y)
         }
-        if peer.lanDirect { return (peer.pathBadge, Palette.greenDark, Palette.greenSoft) }
-        return (peer.pathBadge, Palette.blueDark, Palette.blueSoft2)
     }
 
     var body: some View {
@@ -152,6 +155,7 @@ struct PeerRowCard: View {
             Text(badge.text)
                 .pillStyle(badge.bg, badge.fg, size: 11)
                 .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel(badge.a11y)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
