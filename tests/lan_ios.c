@@ -45,5 +45,20 @@ int main(void) {
     assert(!lan_mac_ok((unsigned char[6]){2}));
     assert(!lan_mac_ok((unsigned char[6]){0}));
     assert(!lan_physical("en0",net.mac));
-    puts("iOS LAN evidence checks passed");
+    // Fresh signed broadcasts are candidate hints only. Replays, stale
+    // packets and changing identities must not start ordinary GNB probes.
+    lan_ios_hint hint={0};
+    const uint32_t ip=0xc0a80102;
+    const unsigned char other[]={2,6,7,8,9,10};
+    assert(!lan_ios_observe(&hint,ip,9016,mac,1,9000000));
+    assert(!lan_ios_observe(&hint,ip,9016,mac,9000000,1));
+    assert(!lan_ios_observe(&hint,ip,9016,mac,10000000,10000000));
+    assert(!lan_ios_observe(&hint,ip,9016,mac,10000000,11000000));
+    assert(!lan_ios_observe(&hint,ip,9016,other,16000000,16000000));
+    assert(!lan_ios_observe(&hint,ip+1,9016,other,22000000,22000000));
+    assert(!lan_ios_observe(&hint,ip+1,9017,other,28000000,28000000));
+    assert(lan_ios_observe(&hint,ip+1,9017,other,34000000,34000000));
+    assert(!lan_ios_observe(&hint,ip+1,9017,other,40000000,40000000));
+    assert(!lan_ios_observe(&hint,ip+1,9017,other,56000000,56000000));
+    puts("iOS LAN evidence and candidate checks passed");
 }
