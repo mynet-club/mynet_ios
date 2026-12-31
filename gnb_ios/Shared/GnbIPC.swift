@@ -13,6 +13,13 @@ struct PeerInfo: Identifiable, Equatable {
     var proxyReady = false
     var connectionStatus = ""
     var transport = ""
+    var lanDirect = false
+    var pathBadge: String {
+        guard online else { return "离线" }
+        guard direct && transport != "utc_tcp" && connectionStatus != "relay" else { return "中继" }
+        let label = lanDirect ? "LAN" : "直连"
+        return latencyMs > 0 ? "\(label) \(latencyMs)ms" : label
+    }
     var lanVerifiedAt: UInt64 = 0
     func isLANNeighbor(at now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> Bool {
         transport != "utc_tcp" && lanVerifiedAt > 0 && now >= lanVerifiedAt && now - lanVerifiedAt <= 6
@@ -88,6 +95,7 @@ enum GnbStatusStore {
                 proxyReady: (obj["proxy_ready"] as? Bool) ?? false,
                 connectionStatus: obj["connection_status"] as? String ?? "",
                 transport: obj["transport"] as? String ?? "",
+                lanDirect: obj["lan_direct"] as? Bool ?? false,
                 lanVerifiedAt: (obj["lan_verified_at"] as? NSNumber)?.uint64Value ?? 0
             )
         }

@@ -128,8 +128,11 @@ struct PeerRowCard: View {
     private var badge: (text: String, fg: Color, bg: Color) {
         if isSelf { return ("本机", Palette.blueDark, Palette.blueSoft2) }
         if !online { return ("离线", Palette.textSecondary, Palette.slateSoft) }
-        if peer.direct { return (peer.linkLabel, Palette.greenDark, Palette.greenSoft) }
-        return (peer.linkLabel, Palette.amberDark, Palette.amberSoft)
+        if !peer.direct || peer.transport == "utc_tcp" || peer.connectionStatus == "relay" {
+            return (peer.pathBadge, Palette.amberDark, Palette.amberSoft)
+        }
+        if peer.lanDirect { return (peer.pathBadge, Palette.greenDark, Palette.greenSoft) }
+        return (peer.pathBadge, Palette.blueDark, Palette.blueSoft2)
     }
 
     var body: some View {
@@ -146,16 +149,9 @@ struct PeerRowCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 3) {
-                if !isSelf && peer.isLANNeighbor() {
-                    Text("同局域网").pillStyle(Palette.greenSoft, Palette.greenDark, size: 11)
-                }
-                Text(badge.text)
-                    .pillStyle(badge.bg, badge.fg, size: 11)
-                Text(peer.latencyMs > 0 ? "\(peer.latencyMs) ms" : "-")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(Color(hex: "#475569"))
-            }
+            Text(badge.text)
+                .pillStyle(badge.bg, badge.fg, size: 11)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

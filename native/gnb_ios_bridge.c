@@ -146,6 +146,7 @@ static void install_signals(void) {
 }
 
 #include "../../mynet_agent/shared/mobilegnb/mobile_exit.h"
+#include "../../mynet_agent/shared/mobilegnb/mobile_path_display.h"
 #include "../../mynet_agent/shared/mobilegnb/mobile_handoff.h"
 static mobile_handoff handoff;
 
@@ -473,6 +474,8 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
     uint64_t local_uuid = g_gnb_core->local_node->uuid64;
 
     off += (size_t)snprintf(buf + off, buf_size - off, "[");
+    struct ifaddrs *interfaces = NULL;
+    if (getifaddrs(&interfaces) != 0) interfaces = NULL;
     int first = 1;
     for (uint64_t i = 0; i < node_num && off + 400 < buf_size; i++) {
         gnb_node_t *n = &ctl->node_zone->node[i];
@@ -523,15 +526,21 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
         lan_verified_at = gnb_ios_lan_verified_at(g_gnb_core, (size_t)i);
 #endif
         long long latency_ms = direct ? (long long)(latency / 1000) : 0;
+        gnb_utc_action_t path = (direct || relay) ? gnb_utc_action(g_gnb_core, n->uuid64) : GNB_UTC_BLOCK;
+        int utc = path == GNB_UTC_FORWARD;
+        int lan = direct == 4 &&
+            !(n->node_relay_mode & GNB_NODE_RELAY_FORCE) &&
+            path == GNB_UTC_NATIVE &&
+            mobile_wifi_endpoint(interfaces, n->udp_sockaddr4);
         off += (size_t)snprintf(buf + off, buf_size - off,
-                 "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"latency_ms\":%lld,"
+                 "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"lan_direct\":%s,\"transport\":\"%s\",\"latency_ms\":%lld,"
                  "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu,\"lan_verified_at\":%llu}",
                  first ? "" : ",",
                  (unsigned long long)n->uuid64,
                  ip4,
                  wan_ip4,
                  relay ? "relay" : direct ? "direct" : "disconnected",
-                 direct ? "true" : "false",
+                 direct ? "true" : "false", lan ? "true" : "false", utc ? "utc_tcp" : "",
                  latency_ms,
                  ready ? "true" : "false",
                  (unsigned long long)n->out_bytes,
@@ -539,6 +548,7 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                  (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec), lan_verified_at);
         first = 0;
     }
+    if (interfaces) freeifaddrs(interfaces);
     size_t tail = (size_t)snprintf(buf + off, buf_size - off, "]");
     off += tail;
     pthread_mutex_unlock(&g_state_lock);
