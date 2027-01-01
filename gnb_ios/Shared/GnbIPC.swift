@@ -35,8 +35,11 @@ struct PeerInfo: Identifiable, Equatable {
         }
     }
     var lanVerifiedAt: UInt64 = 0
+    var lanSession = false
+    var lanEvidence = 0
+    var lanGatewayStatus = -4
     func isLANNeighbor(at now: UInt64 = UInt64(Date().timeIntervalSince1970)) -> Bool {
-        transport != "utc_tcp" && lanVerifiedAt > 0 && now >= lanVerifiedAt && now - lanVerifiedAt <= 6
+        transport != "utc_tcp" && lanVerifiedAt > 0 && now >= lanVerifiedAt && now - lanVerifiedAt <= (lanDirect && lanSession ? 75 : 6)
     }
     var online: Bool { direct || connectionStatus == "relay" }
     var linkLabel: String {
@@ -110,7 +113,10 @@ enum GnbStatusStore {
                 connectionStatus: obj["connection_status"] as? String ?? "",
                 transport: obj["transport"] as? String ?? "",
                 lanDirect: obj["lan_direct"] as? Bool ?? false,
-                lanVerifiedAt: (obj["lan_verified_at"] as? NSNumber)?.uint64Value ?? 0
+                lanVerifiedAt: (obj["lan_verified_at"] as? NSNumber)?.uint64Value ?? 0,
+                lanSession: obj["lan_session"] as? Bool ?? false,
+                lanEvidence: (obj["lan_evidence"] as? NSNumber)?.intValue ?? 0,
+                lanGatewayStatus: (obj["lan_gateway_status"] as? NSNumber)?.intValue ?? -4
             )
         }
     }

@@ -120,7 +120,7 @@ struct DeviceTile: View {
     private var kind: DeviceKind {
         if isSelf { return UIDevice.current.userInterfaceIdiom == .pad ? .tablet : .phone }
         return DeviceKind.resolve(platform: profile?.platform ?? "",
-                                  hints: (profile?.hardware ?? "") + " " + name)
+                                  hints: (profile?.hardware ?? "") + " " + (profile?.name ?? name))
     }
 
     var body: some View {

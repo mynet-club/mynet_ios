@@ -514,10 +514,14 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
         }
         // Match proxy_node_available for native iOS. Eligibility does not
         // imply a measured RTT or that every flow uses this exit.
+#ifdef GNB_PROXY_EXIT_READY_API
+        int ready = gnb_proxy_exit_ready(g_gnb_core, n->uuid64);
+#else
         int ready = n->tun_addr4.s_addr &&
             (n->udp_addr_status & (GNB_NODE_STATUS_IPV4_PONG | GNB_NODE_STATUS_IPV6_PONG)) &&
             (!n->addr4_update_ts_sec ||
              g_gnb_core->now_time_sec - n->addr4_update_ts_sec <= GNB_PROXY_PONG_TTL_SEC);
+#endif
         int relay = mynet_mobile_relay_active(n, g_gnb_core->now_time_sec);
         int direct = relay ? 0 : mynet_mobile_measured_family(n, g_gnb_core->now_time_sec);
         int64_t latency = direct == 6 ? n->addr6_ping_latency_usec : n->addr4_ping_latency_usec;
@@ -528,19 +532,24 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
         long long latency_ms = direct ? (long long)(latency / 1000) : 0;
         gnb_utc_action_t path = (direct || relay) ? gnb_utc_action(g_gnb_core, n->uuid64) : GNB_UTC_BLOCK;
         int utc = path == GNB_UTC_FORWARD;
-        int lan = 0;
+        int lan = 0, session = 0, gateway_status = -4;
 #ifdef GNB_IOS_LAN_ENDPOINT
         struct sockaddr_in endpoint = n->udp_sockaddr4;
+#ifdef GNB_IOS_LAN_SESSION
+        lan_verified_at = gnb_ios_endpoint_session(g_gnb_core, (size_t)i, endpoint, &session, &gateway_status);
+#else
         lan_verified_at = gnb_ios_endpoint_verified_at(g_gnb_core, (size_t)i, endpoint);
+#endif
         lan = lan_verified_at && lan_verified_at <= g_gnb_core->now_time_sec &&
-            g_gnb_core->now_time_sec - lan_verified_at <= 6 && direct == 4 &&
+            (session==1 || g_gnb_core->now_time_sec - lan_verified_at <= 6) &&
+            direct == 4 &&
             !(n->node_relay_mode & GNB_NODE_RELAY_FORCE) &&
             path == GNB_UTC_NATIVE &&
             mobile_wifi_endpoint(interfaces, endpoint);
 #endif
         off += (size_t)snprintf(buf + off, buf_size - off,
                  "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"lan_direct\":%s,\"transport\":\"%s\",\"latency_ms\":%lld,"
-                 "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu,\"lan_verified_at\":%llu}",
+                 "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu,\"lan_verified_at\":%llu,\"lan_session\":%s,\"lan_evidence\":%d,\"lan_gateway_status\":%d}",
                  first ? "" : ",",
                  (unsigned long long)n->uuid64,
                  ip4,
@@ -551,7 +560,7 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
                  ready ? "true" : "false",
                  (unsigned long long)n->out_bytes,
                  (unsigned long long)n->in_bytes,
-                 (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec), lan_verified_at);
+                 (unsigned long long)(direct == 6 ? n->addr6_update_ts_sec : n->addr4_update_ts_sec), lan_verified_at, session==1 && lan ? "true" : "false", session, gateway_status);
         first = 0;
     }
     if (interfaces) freeifaddrs(interfaces);

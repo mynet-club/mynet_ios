@@ -41,6 +41,13 @@ int main(void) {
 
     const uint32_t separate = 0xc0000201, ordinary = 0xc6336401;
     assert(gnb_proxy_pick_exit(&core, separate) == &nodes[2]);
+#ifdef GNB_PROXY_EXIT_READY_API
+    assert(gnb_proxy_exit_ready(&core, nodes[2].uuid64));
+    nodes[2].udp_addr_status |= GNB_NODE_INGRESS_CLOSED;
+    assert(!gnb_proxy_exit_ready(&core, nodes[2].uuid64));
+    nodes[2].udp_addr_status = GNB_NODE_STATUS_IPV4_PONG | GNB_NODE_MISS_MASK;
+    assert(!gnb_proxy_exit_ready(&core, nodes[2].uuid64));
+#endif
     nodes[2].udp_addr_status = 0;
     assert(!gnb_proxy_pick_exit(&core, separate));
     assert(gnb_proxy_pick_exit(&core, ordinary) == &nodes[0]);

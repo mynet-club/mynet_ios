@@ -328,7 +328,7 @@ final class AppModel: ObservableObject {
         wsConnected = snap.wsConnected
         heartbeatOk = snap.heartbeatOk
         lastHeartbeatAt = snap.lastHeartbeatAt
-        if !snap.observedIp.isEmpty { observedIp = snap.observedIp }
+        observedIp = snap.observedIp
         bundleRevision = snap.bundleRevision
         if !snap.lastError.isEmpty {
             lastError = snap.lastError
@@ -456,6 +456,9 @@ final class AppModel: ObservableObject {
                 peerRates = [:]
             }
             peers = current
+            #if LAN2_DIAGNOSTICS
+            if sameNode { recordLAN2(current) }
+            #endif
             if activeExitClient == true, activeRouteMode != .rule, let peer = exitPeer {
                 receivedFromExit = exitReception.sample(peer: peer.id, bytes: peer.rx,
                                                         now: ProcessInfo.processInfo.systemUptime)
@@ -522,6 +525,30 @@ final class AppModel: ObservableObject {
             showToast("已复制\(label)")
         }
     }
+
+    #if LAN2_DIAGNOSTICS
+    // Private build only. Record classifications, never names or physical addresses.
+    private var lastLAN2Snapshot: Data?
+    private func recordLAN2(_ rows: [PeerInfo]) {
+        let profiles = Dictionary(cloudNodesCache.map { ($0.nodeId, $0) }, uniquingKeysWith: { _, b in b })
+        let summary: [[String: Any]] = rows.map { row in
+            let profile = profiles[row.id]
+            let icon = DeviceKind.resolve(platform: profile?.platform ?? "",
+                hints: (profile?.hardware ?? "") + " " + (profile?.name ?? displayNodeName(row.id)))
+            return ["tail": Int(row.ip.split(separator: ".").last ?? "") ?? -1,
+                    "profile": profile != nil, "hardware": profile?.hardware.contains(where: { !$0.isWhitespace }) == true,
+                    "asset": icon.asset, "color": profile?.managementOnline == true,
+                    "proxyReady": row.proxyReady, "rx": row.rx, "tx": row.tx, "path": row.pathBadgeCode, "evidence": row.lanEvidence, "gateway": row.lanGatewayStatus]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
+              data != lastLAN2Snapshot,
+              let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        do {
+            try data.write(to: dir.appendingPathComponent("LAN2Diagnostics.json"), options: [.atomic, .completeFileProtection])
+            lastLAN2Snapshot = data
+        } catch { return }
+    }
+    #endif
 
     func displayNodeName(_ id: String) -> String {
         if id.isEmpty { return "" }
@@ -1208,7 +1235,7 @@ final class AppModel: ObservableObject {
         if names.isEmpty { names = await LocalApiClient.getPeerNames(ids: []) }
         if !names.isEmpty {
             for (id, nm) in names { saveNodeName(id, nm) }
-            return
+            if !cloudNodesCache.isEmpty { return }
         }
         let generation = agentState.generation
         let observer = nodeId
@@ -1362,9 +1389,7 @@ final class AppModel: ObservableObject {
             let stamp = stamps.compactMap { value in
                 (value as? NSNumber)?.doubleValue ?? Double(value as? String ?? "")
             }.first { $0 > 0 } ?? 0
-            let hints = ["hardware_model", "device_model", "device_type", "device_name",
-                         "hostname", "machine_name", "virtualization", "os_name"]
-                .map { str([$0]) }.joined(separator: " ")
+            let metadata = DeviceKind.metadata(item)
             result.append(CloudNodeItem(
                 nodeId: nid,
                 name: name,
@@ -1375,8 +1400,8 @@ final class AppModel: ObservableObject {
                 isInUse: code == 1 || code == 2 || code == 99,
                 management: presence?["device_status"] as? String ?? str(["device_status"]),
                 heartbeat: stamp > 100_000_000_000 ? stamp / 1000 : stamp,
-                hardware: hints + (str(["cloud_provider"]).isEmpty ? "" : " cloud host"),
-                platform: str(["os_type", "os_name", "os", "platform"])
+                hardware: metadata.hardware,
+                platform: metadata.platform
             ))
         }
         return result
