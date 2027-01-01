@@ -1,6 +1,6 @@
 {
-  "version": "1.7.0-beta-rc.4",
-  "build": 31,
+  "version": "1.7.1-beta-rc.1",
+  "build": 32,
   "agent": "3d5562a0b82226f5478ac7072fdcd0215ae3c4aa",
   "utc": "d9c454ab37c0051ca9d4a3ece0d0616e43d466c0",
   "components": {
