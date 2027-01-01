@@ -7,6 +7,9 @@ import re
 root = Path(__file__).resolve().parents[1]
 inputs = json.loads((root / "release-inputs.json").read_text())
 inputs["gnb"] = (root / "gnb.revision").read_text().strip()
+if not re.fullmatch(r"[0-9a-f]{8}", inputs.get("release_build", "")):
+    raise SystemExit("Invalid MyNet release build")
+
 # Admission binds this public beta to the audited source and release table.
 if (inputs.get("gnb_scope") != "public-beta" or
         inputs.get("gnb_checkout") != "45b3607510540cc704ef288d38c0e8452133ccc0" or

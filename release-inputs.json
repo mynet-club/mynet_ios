@@ -1,7 +1,7 @@
 {
   "version": "1.0.0-beta.1",
   "build": 33,
-  "agent": "3d5562a0b82226f5478ac7072fdcd0215ae3c4aa",
+  "agent": "2158209587540b495f708e053cce31434019e74d",
   "utc": "d9c454ab37c0051ca9d4a3ece0d0616e43d466c0",
   "components": {
     "agent": "1.0.0-beta.1",
@@ -11,5 +11,6 @@
   },
   "gnb_checkout": "45b3607510540cc704ef288d38c0e8452133ccc0",
   "gnb_scope": "public-beta",
-  "display_name": "MyNet 1.0 Beta"
+  "display_name": "MyNet 1.0 Beta",
+  "release_build": "32c8cca8"
 }

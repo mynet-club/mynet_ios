@@ -16,7 +16,7 @@ enum ReleaseComponents {
         return inputs
     }()
 
-    static var displayName: String { inputs?.display_name ?? "MyNet" }
+    static var displayName: String { (inputs?.display_name ?? "MyNet") + " · " + ReleaseBuild.id }
 
     static let summary: String = {
         guard let inputs else { return "内嵌组件版本未提供" }

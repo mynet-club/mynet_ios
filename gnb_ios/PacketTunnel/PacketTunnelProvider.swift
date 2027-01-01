@@ -33,7 +33,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastWrittenPeersData: Data?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        logger.info("startTunnel requested")
+        logger.info("startTunnel requested, MyNet build \(ReleaseBuild.id, privacy: .public)")
         gnb_ios_stop()
 
         do {
