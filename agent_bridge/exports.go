@@ -96,7 +96,7 @@ func MynetAgentClaimNode(nodeIDC *C.char) *C.char {
 }
 
 // MynetAgentClaimProbe 在**不消费 token**的前提下回答：这个载荷要绑定哪个节点、本机是否已有它的密钥。
-// UI 拿到 has_local_key=true 时先弹确认框，再决定调 ClaimToken 还是 ClaimTokenForce。
+// UI 拿到 has_local_key=true 时让用户选择复用或确认重建。
 //
 //export MynetAgentClaimProbe
 func MynetAgentClaimProbe(rawInputC *C.char) *C.char {
@@ -107,18 +107,23 @@ func MynetAgentClaimProbe(rawInputC *C.char) *C.char {
 //
 //export MynetAgentClaimToken
 func MynetAgentClaimToken(rawInputC *C.char) *C.char {
-	return doClaimToken(C.GoString(rawInputC), false)
+	return doClaimToken(C.GoString(rawInputC), false, false)
 }
 
 // MynetAgentClaimTokenForce 用户在确认框里选择「重建密钥」后调用。
 //
 //export MynetAgentClaimTokenForce
 func MynetAgentClaimTokenForce(rawInputC *C.char) *C.char {
-	return doClaimToken(C.GoString(rawInputC), true)
+	return doClaimToken(C.GoString(rawInputC), true, false)
 }
 
-func doClaimToken(raw string, rebuildKeys bool) *C.char {
-	return toCJSON(globalAgent.control.ClaimToken(raw, rebuildKeys, false, canonicalGatewayURL, globalAgent.changeIdentity))
+//export MynetAgentClaimTokenReuse
+func MynetAgentClaimTokenReuse(rawInputC *C.char) *C.char {
+	return doClaimToken(C.GoString(rawInputC), false, true)
+}
+
+func doClaimToken(raw string, rebuildKeys, reuseKeys bool) *C.char {
+	return toCJSON(globalAgent.control.ClaimToken(raw, rebuildKeys, reuseKeys, canonicalGatewayURL, globalAgent.changeIdentity))
 }
 
 //export MynetAgentSyncBundle

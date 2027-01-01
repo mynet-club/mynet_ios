@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
+    @State private var rebuildRequest: ClaimRequest?
     @State private var scannerVisible = false
     @State private var showAlbum = false
 
@@ -65,22 +66,27 @@ struct ContentView: View {
                 onCancel: { model.showScanner = false }
             )
         }
-        .alert(item: $model.confirm) { req in
-            if req.destructive {
-                return Alert(
-                    title: Text(req.title),
-                    message: Text(req.message),
-                    primaryButton: .destructive(Text(req.confirmTitle)) { req.onConfirm() },
-                    secondaryButton: .cancel(Text(req.cancelTitle))
-                )
+        .alert("选择绑定方式", isPresented: showing($model.claimChoice), presenting: model.claimChoice) { request in
+            if request.canReuse {
+                Button("使用原密钥绑定") { model.startClaimToken(raw: request.raw, mode: .reuse) }
             }
-            return Alert(
-                title: Text(req.title),
-                message: Text(req.message),
-                primaryButton: .default(Text(req.confirmTitle)) { req.onConfirm() },
-                secondaryButton: .cancel(Text(req.cancelTitle))
-            )
+            Button("重建密钥", role: .destructive) { rebuildRequest = request }
+            Button("取消", role: .cancel) { model.tokenResult = "已取消绑定" }
+        } message: { request in
+            Text(request.canReuse
+                 ? "设备「\(request.device)」已有密钥。使用原密钥绑定会重新登记原公钥，保留本机私钥。"
+                 : "该设备已有密钥。要使用原密钥，请取消并扫描含目标节点的二维码。")
         }
+        .alert("确认重建密钥？", isPresented: showing($rebuildRequest), presenting: rebuildRequest) { request in
+            Button("重建并绑定", role: .destructive) { model.startClaimToken(raw: request.raw, mode: .rebuild) }
+            Button("取消", role: .cancel) { model.tokenResult = "已取消重建，原密钥保持不变" }
+        } message: { request in
+            Text("将替换「\(request.device)」的原密钥。使用旧密钥的设备将失联，对端需要重新同步公钥。")
+        }
+    }
+
+    private func showing(_ request: Binding<ClaimRequest?>) -> Binding<Bool> {
+        Binding(get: { request.wrappedValue != nil }, set: { if !$0 { request.wrappedValue = nil } })
     }
 
     @ViewBuilder

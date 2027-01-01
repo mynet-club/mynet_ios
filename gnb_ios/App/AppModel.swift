@@ -49,14 +49,10 @@ struct MockAppItem: Identifiable, Equatable {
     var id: String { package }
 }
 
-struct ConfirmRequest: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
-    let confirmTitle: String
-    let cancelTitle: String
-    let destructive: Bool
-    let onConfirm: () -> Void
+struct ClaimRequest {
+    let raw: String
+    let device: String
+    let canReuse: Bool
 }
 
 enum AppSheet: Identifiable {
@@ -141,7 +137,7 @@ final class AppModel: ObservableObject {
 
     // Sheets / dialogs / toast
     @Published var sheet: AppSheet? = nil
-    @Published var confirm: ConfirmRequest? = nil
+    @Published var claimChoice: ClaimRequest? = nil
     @Published var showScanner: Bool = false
     @Published var scannedToken: String? = nil
     @Published var toastText: String? = nil
@@ -1144,65 +1140,53 @@ final class AppModel: ObservableObject {
 
     // MARK: - Claim / device actions
 
-    func runClaimToken(raw: String, rebuildKeys: Bool = false) {
+    func runClaimToken(raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             showToast("请先扫码或粘贴配对码")
-            return
-        }
-        if rebuildKeys {
-            startClaimToken(raw: trimmed, rebuildKeys: true)
             return
         }
         tokenResult = "正在检查本机是否已有该设备..."
         Task { [self] in
             _ = await ensureAgentStarted()
             let probe = await Task.detached { AgentBridge.claimProbe(trimmed) }.value
-            if (probe["has_local_key"] as? Bool) == true {
-                let nid = (probe["node_id"] as? String) ?? ""
-                let keyPath = (probe["key_path"] as? String) ?? ""
-                tokenResult = "该设备已在本机绑定过，等待你确认是否重建密钥"
-                confirmRebuildKeys(nodeId: nid, keyPath: keyPath) { [weak self] in
-                    self?.startClaimToken(raw: trimmed, rebuildKeys: true)
-                }
+            guard probe["ok"] as? Bool == true, let hasKey = probe["has_local_key"] as? Bool else {
+                tokenResult = "绑定预检失败：" + (probe["error"] as? String ?? "无法检查本机设备，请重试")
+                return
+            }
+            if hasKey {
+                chooseClaimKeys(trimmed, node: probe["node_id"] as? String ?? "")
             } else {
-                startClaimToken(raw: trimmed, rebuildKeys: false)
+                startClaimToken(raw: trimmed, mode: .new)
             }
         }
     }
 
-    private func confirmRebuildKeys(nodeId nid: String, keyPath: String, onConfirm: @escaping () -> Void) {
-        let who = nid.isEmpty ? "该设备" : "设备 \(displayNodeName(nid))"
-        var msg = "本机已有该设备的私钥"
-        if !keyPath.isEmpty { msg += "：\n\(keyPath)" }
-        msg += "\n\n重建密钥会替换旧私钥，旧设备与已同步旧公钥的对端将失联。\n如果只是想重新连接，请取消本对话框，直接去【连接】页点连接。"
-        confirm = ConfirmRequest(
-            title: "\(who) 已在本机绑定过",
-            message: msg,
-            confirmTitle: "重建密钥",
-            cancelTitle: "取消（保留原密钥）",
-            destructive: true,
-            onConfirm: onConfirm
-        )
+    private func chooseClaimKeys(_ raw: String, node: String) {
+        tokenResult = "该设备已有密钥，请选择绑定方式"
+        claimChoice = ClaimRequest(raw: raw, device: node.isEmpty ? "该设备" : displayNodeName(node), canReuse: !node.isEmpty)
     }
 
-    private func startClaimToken(raw: String, rebuildKeys: Bool) {
-        tokenResult = rebuildKeys ? "正在按确认重建密钥并绑定..." : "正在本机生成 Ed25519 密钥并向网关绑定..."
+    func startClaimToken(raw: String, mode: AgentBridge.ClaimMode) {
+        switch mode {
+        case .new: tokenResult = "正在生成密钥并绑定…"
+        case .reuse: tokenResult = "正在使用原密钥绑定…"
+        case .rebuild: tokenResult = "正在重建密钥并绑定…"
+        }
         Task { [self] in
             _ = await ensureAgentStarted()
-            let resp = await Task.detached { AgentBridge.claimToken(raw, rebuildKeys: rebuildKeys) }.value
+            let resp = await Task.detached { AgentBridge.claimToken(raw, mode: mode) }.value
             let nid = (resp["node_id"] as? String) ?? ""
             if !nid.isEmpty { readNodeNameFromBundle(nid) }
-            if (resp["needs_confirm"] as? Bool) == true && !rebuildKeys {
-                tokenResult = "该设备已在本机绑定过，等待你确认是否重建密钥"
-                confirmRebuildKeys(nodeId: nid, keyPath: "") { [weak self] in
-                    self?.startClaimToken(raw: raw, rebuildKeys: true)
-                }
+            if resp["needs_confirm"] as? Bool == true && mode == .new {
+                chooseClaimKeys(raw, node: nid)
+            } else if resp["needs_confirm"] as? Bool == true && mode == .reuse {
+                tokenResult = "绑定未完成：云端公钥与本机原密钥不一致。原密钥已保留，请核对设备。"
             } else if (resp["ok"] as? Bool) == true {
                 await refreshFromAgent()
                 let shown = nid.isEmpty ? nodeId : nid
                 tokenResult = "✓ 绑定成功（设备 \(displayNodeName(shown))），正在跳转连接页..."
-                showToast(rebuildKeys ? "已重建密钥并绑定" : "设备绑定完成")
+                showToast(mode == .reuse ? "已使用原密钥绑定" : mode == .rebuild ? "已重建密钥并绑定" : "设备绑定完成")
                 activeTab = 0
                 if running || reconnecting { reconnectIfRunning() }
             } else {

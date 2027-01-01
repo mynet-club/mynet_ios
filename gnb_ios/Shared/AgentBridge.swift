@@ -152,10 +152,16 @@ enum AgentBridge {
         })
     }
 
-    static func claimToken(_ raw: String, rebuildKeys: Bool) -> [String: Any] {
+    enum ClaimMode { case new, reuse, rebuild }
+
+    static func claimToken(_ raw: String, mode: ClaimMode) -> [String: Any] {
         parseObject(callString {
             withMutableCString(raw) { r in
-                rebuildKeys ? MynetAgentClaimTokenForce(r) : MynetAgentClaimToken(r)
+                switch mode {
+                case .new: return MynetAgentClaimToken(r)
+                case .reuse: return MynetAgentClaimTokenReuse(r)
+                case .rebuild: return MynetAgentClaimTokenForce(r)
+                }
             }
         })
     }

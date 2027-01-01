@@ -16,6 +16,7 @@ char* MynetAgentListNodes(void);
 char* MynetAgentClaimNode(char* nodeIDC);
 char* MynetAgentClaimProbe(char* rawInputC);
 char* MynetAgentClaimToken(char* rawInputC);
+char* MynetAgentClaimTokenReuse(char* rawInputC);
 char* MynetAgentClaimTokenForce(char* rawInputC);
 char* MynetAgentSyncBundle(int forceC);
 void MynetAgentNetworkRebound(long long generation);
