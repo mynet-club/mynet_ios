@@ -3,6 +3,10 @@ import SwiftUI
 struct SheetHost: View {
     @ObservedObject var model: AppModel
     let sheet: AppSheet
+    private var peerSheet: Bool {
+        if case .peerDetail = sheet { return true }
+        return false
+    }
 
     var body: some View {
         Group {
@@ -11,11 +15,11 @@ struct SheetHost: View {
             case .proxyExit: ProxyExitPicker(model: model)
             case .cleanDns: CleanDnsPicker(model: model)
             case .deviceSwitcher: DeviceSwitcher(model: model)
-            case .peerDetail(let p): PeerDetailView(model: model, peer: p)
+            case .peerDetail(let p): PeerDetailView(model: model, snapshot: p)
             case .appPicker: AppPickerView(model: model)
             }
         }
-        .background(Color(hex: "#F8FAFC").ignoresSafeArea())
+        .background((peerSheet ? Color(uiColor: .systemGroupedBackground) : Color(hex: "#F8FAFC")).ignoresSafeArea())
         .overlay(alignment: .bottom) {
             if let toast = model.toastText {
                 ToastBanner(text: toast)
@@ -25,7 +29,7 @@ struct SheetHost: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: model.toastText)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(peerSheet ? nil : .light)
     }
 }
 
@@ -197,8 +201,8 @@ struct ProxyExitPicker: View {
     }
 
     private func latencyPart(_ p: PeerInfo) -> String {
-        guard model.running, p.latencyMs > 0 else { return "" }
-        return " · \(p.latencyMs) ms"
+        guard model.running, let delay = p.displayRTT else { return "" }
+        return " · \(delay)ms"
     }
 
     private func badgeText(_ c: AppModel.ExitCandidate) -> (text: String, bg: Color, fg: Color) {
@@ -489,6 +493,7 @@ private struct DeviceRow: View {
         let badgeText: String = isCurrent ? "当前本机" : (item.isAvailable ? "可用" : item.statusLabel)
         Button(action: onTap) {
             HStack(alignment: .center, spacing: 8) {
+                DeviceTile(profile: item, name: item.name, isSelf: isCurrent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.system(size: 14, weight: .bold))
@@ -514,28 +519,40 @@ private struct DeviceRow: View {
 
 struct PeerDetailView: View {
     @ObservedObject var model: AppModel
-    let peer: PeerInfo
+    let snapshot: PeerInfo
+    private var peer: PeerInfo {
+        if snapshot.id == model.nodeId { return snapshot }
+        if model.running, let current = model.peers.first(where: { $0.id == snapshot.id }) { return current }
+        var stale = snapshot
+        stale.direct = false
+        stale.connectionStatus = "disconnected"
+        return stale
+    }
 
     private var isSelf: Bool { peer.id == model.nodeId }
     private var name: String { model.displayNodeName(peer.id) }
-    private var online: Bool { peer.direct || peer.latencyMs > 0 }
+
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text(isSelf ? "本机设备详情" : "互联设备详情")
                     .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(Palette.textPrimary)
+                    .foregroundColor(.primary)
                     .padding(.bottom, 8)
 
                 VStack(spacing: 0) {
                     detailRow("设备", name != peer.id ? name : "未命名设备")
                     detailRow("节点 ID", peer.id.isEmpty ? "-" : peer.id)
                     detailRow("虚拟 IP", peer.ip.isEmpty ? "-" : peer.ip)
-                    detailRow("状态", !online ? "离线" : (isSelf ? "本机 · 在线" : "在线"))
-                    detailRow("链路", peer.linkLabel)
-                    if peer.isLANNeighbor() { detailRow("邻居关系", "同局域网") }
-                    if peer.latencyMs > 0 { detailRow("延迟", "\(peer.latencyMs) ms") }
+                    if !isSelf {
+                        detailRow("设备心跳", model.cloudNodesCache.first { $0.nodeId == peer.id }?.managementLabel ?? "管理未知")
+                        detailRow("链路", peer.pathBadgeCode + " · " + peer.pathFullLabel)
+                        if peer.pathBadgeCode == "T" { detailRow("底层链路", peer.connectionStatus) }
+                        if peer.pathBadgeCode == "L" { detailRow("LAN2", "当前端点已验证") }
+                        if let ms = peer.displayRTT { detailRow("延迟", "\(ms)ms") }
+                        if peer.pathBadgeCode != "N", let rate = model.peerRates[peer.id] { detailRow("速率", rate) }
+                    }
                     detailRow("收 / 发", "↓\(fmtBytes(peer.rx))  ↑\(fmtBytes(peer.tx))")
                     if isSelf {
                         detailRow("隧道", model.running ? "运行中 · utun" : "未运行")
@@ -547,7 +564,7 @@ struct PeerDetailView: View {
                         if !model.email.isEmpty { detailRow("账号", model.email) }
                     }
                 }
-                .cardStyle()
+                .cardStyle(fill: Color(uiColor: .secondarySystemGroupedBackground))
 
                 Button("关闭") { model.sheet = nil }
                     .buttonStyle(PrimaryButtonStyle(bg: Palette.blueDark, radius: 10, height: 42))
@@ -561,11 +578,11 @@ struct PeerDetailView: View {
         HStack(alignment: .top, spacing: 8) {
             Text(label)
                 .font(.system(size: 13))
-                .foregroundColor(Palette.textSecondary)
+                .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(value)
                 .font(.system(size: 13, weight: .bold))
-                .foregroundColor(Palette.textPrimary)
+                .foregroundColor(.primary)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.vertical, 7)

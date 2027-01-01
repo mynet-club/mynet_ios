@@ -24,6 +24,21 @@ struct CloudNodeItem: Identifiable, Equatable {
     let statusLabel: String
     let isAvailable: Bool
     let isInUse: Bool
+    var management = ""
+    var heartbeat: Double = 0
+    var hardware = ""
+    var platform = ""
+
+    var managementOnline: Bool {
+        DeviceKind.online(management, heartbeat: heartbeat)
+    }
+
+    var managementLabel: String {
+        let age = Date().timeIntervalSince1970 - heartbeat
+        if managementOnline { return "管理在线" }
+        if management == "offline" || (heartbeat > 0 && age > 180) { return "管理离线" }
+        return "管理未知"
+    }
 
     var id: String { nodeId }
 }
@@ -154,7 +169,35 @@ final class AppModel: ObservableObject {
 
     private let tunnel: TunnelManager
     private var agentState = AgentStateSnapshot()
-    private var cloudNodesCache: [CloudNodeItem] = []
+    @Published private(set) var cloudNodesCache: [CloudNodeItem] = []
+    private var rateSample: (session: String, time: Double, peers: [String: PeerInfo])?
+    private(set) var peerRates: [String: String] = [:]
+
+    private func updateRates(_ rows: [PeerInfo], session: String) {
+        // The extension writes only changed samples, independently of the UI tick.
+        guard let date = try? AppGroupPaths.peersJSONURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              (0...8).contains(Date().timeIntervalSince(date)) else {
+            rateSample = nil
+            peerRates = [:]
+            return
+        }
+        let now = date.timeIntervalSince1970
+        if rateSample?.session == session && rateSample?.time == now { return }
+        let previous = rateSample
+        rateSample = (session, now, Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new }))
+        peerRates.removeAll(keepingCapacity: true)
+        guard let old = previous, old.session == session else { return }
+        let dt = now - old.time
+        guard (0.25...10).contains(dt) else { return }
+        for p in rows {
+            guard let q = old.peers[p.id], p.ip == q.ip, p.pathBadgeCode != "N",
+                  p.pathBadgeCode == q.pathBadgeCode, p.rx >= q.rx, p.tx >= q.tx else { continue }
+            func rate(_ bytes: UInt64) -> String {
+                fmtBytes(UInt64(min(Double(Int64.max / 2), Double(bytes) / dt))) + "/s"
+            }
+            peerRates[p.id] = "↓" + rate(p.rx - q.rx) + "  ↑" + rate(p.tx - q.tx)
+        }
+    }
     private var cloudNodesLoading = false
     private var lastCloudFetchAt = Date.distantPast
     private var lastAgentRefreshAt = Date.distantPast
@@ -245,6 +288,13 @@ final class AppModel: ObservableObject {
             snap.wsConnected = ws
             if snap.lastError.hasPrefix("heartbeat:") { snap.lastError = "" }
             if live.controlTimeout == true { snap.lastError = "heartbeat: timeout" }
+        }
+        if agentState.generation != snap.generation || agentState.nodeId != snap.nodeId ||
+            agentState.tenantId != snap.tenantId || agentState.loggedIn != snap.loggedIn {
+            cloudNodesCache = []
+            lastCloudFetchAt = .distantPast
+            rateSample = nil
+            peerRates = [:]
         }
         agentState = snap
         let settings = probeSettings(snap)
@@ -398,7 +448,14 @@ final class AppModel: ObservableObject {
             }
             totalRx = s.rxBytes ?? 0
             totalTx = s.txBytes ?? 0
-            peers = GnbStatusStore.readPeers()
+            let current = GnbStatusStore.readPeers()
+            if sameNode, let start = s.startedAt {
+                updateRates(current, session: "\(nodeId)/\(start)")
+            } else {
+                rateSample = nil
+                peerRates = [:]
+            }
+            peers = current
             if activeExitClient == true, activeRouteMode != .rule, let peer = exitPeer {
                 receivedFromExit = exitReception.sample(peer: peer.id, bytes: peer.rx,
                                                         now: ProcessInfo.processInfo.systemUptime)
@@ -407,6 +464,8 @@ final class AppModel: ObservableObject {
             }
         } else {
             clearExitReception()
+            rateSample = nil
+            peerRates = [:]
             running = false
             defaultExits = []
             activeExitClient = nil
@@ -643,6 +702,9 @@ final class AppModel: ObservableObject {
     func tick() {
         syncTunnelState()
         let now = Date()
+        if activeTab == 1 && loggedIn && now.timeIntervalSince(lastCloudFetchAt) >= 60 && !cloudNodesLoading {
+            Task { await fetchCloudNodes() }
+        }
         if now.timeIntervalSince(lastAgentRefreshAt) >= 2.0 {
             lastAgentRefreshAt = now
             Task { await refreshFromAgentLight() }
@@ -1148,7 +1210,10 @@ final class AppModel: ObservableObject {
             for (id, nm) in names { saveNodeName(id, nm) }
             return
         }
+        let generation = agentState.generation
+        let observer = nodeId
         let res = await LocalApiClient.getCloudNodes()
+        guard generation == agentState.generation, observer == nodeId else { return }
         if res.ok, let raw = res.raw {
             let items = parseCloudNodes(raw)
             for n in items { saveNodeName(n.nodeId, n.name) }
@@ -1291,6 +1356,15 @@ final class AppModel: ObservableObject {
             case 99: label = "维护中"
             default: label = "已配置"
             }
+            let presence = item["device_presence"] as? [String: Any]
+            let stamps = [presence?["last_heartbeat_at"], item["last_heartbeat_ts"],
+                          item["last_heartbeat_at"], item["last_seen"]]
+            let stamp = stamps.compactMap { value in
+                (value as? NSNumber)?.doubleValue ?? Double(value as? String ?? "")
+            }.first { $0 > 0 } ?? 0
+            let hints = ["hardware_model", "device_model", "device_type", "device_name",
+                         "hostname", "machine_name", "virtualization", "os_name"]
+                .map { str([$0]) }.joined(separator: " ")
             result.append(CloudNodeItem(
                 nodeId: nid,
                 name: name,
@@ -1298,7 +1372,11 @@ final class AppModel: ObservableObject {
                 statusCode: code,
                 statusLabel: label,
                 isAvailable: code == -1,
-                isInUse: code == 1 || code == 2 || code == 99
+                isInUse: code == 1 || code == 2 || code == 99,
+                management: presence?["device_status"] as? String ?? str(["device_status"]),
+                heartbeat: stamp > 100_000_000_000 ? stamp / 1000 : stamp,
+                hardware: hints + (str(["cloud_provider"]).isEmpty ? "" : " cloud host"),
+                platform: str(["os_type", "os_name", "os", "platform"])
             ))
         }
         return result
@@ -1309,7 +1387,10 @@ final class AppModel: ObservableObject {
         cloudNodesLoading = true
         defer { cloudNodesLoading = false }
         _ = await ensureAgentStarted()
+        let generation = agentState.generation
+        let observer = nodeId
         let res = await LocalApiClient.getCloudNodes()
+        guard generation == agentState.generation, observer == nodeId else { return }
         if res.ok, let raw = res.raw {
             let items = parseCloudNodes(raw)
             if !items.isEmpty {

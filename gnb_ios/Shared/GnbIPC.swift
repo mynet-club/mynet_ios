@@ -15,20 +15,22 @@ struct PeerInfo: Identifiable, Equatable {
     var transport = ""
     var lanDirect = false
     var pathBadgeCode: String {
-        guard online else { return "N" }
-        guard direct && transport != "utc_tcp" && connectionStatus != "relay" else { return "R" }
-        return lanDirect ? "L" : "D"
+        let nativeDirect = direct && (connectionStatus == "direct" || connectionStatus.isEmpty)
+        guard nativeDirect || connectionStatus == "relay" else { return "N" }
+        if transport == "utc_tcp" { return "T" }
+        if connectionStatus == "relay" { return "R" }
+        return lanDirect && isLANNeighbor() ? "L" : "D"
     }
-    var pathBadge: String {
-        let code = pathBadgeCode
-        if code == "N" { return "N" }
-        return latencyMs > 0 ? "\(code) \(latencyMs)ms" : code
+    var displayRTT: Int? {
+        // The bridge currently measures native v4/v6 pongs only.
+        ["L", "D"].contains(pathBadgeCode) && latencyMs > 0 ? latencyMs : nil
     }
     var pathFullLabel: String {
         switch pathBadgeCode {
         case "L": return "局域网直连"
         case "D": return "普通直连"
-        case "R": return transport == "utc_tcp" ? "中继（UTC · TCP）" : "中继"
+        case "T": return "TCP 连接（UTC · TCP）"
+        case "R": return "中继"
         default: return "未连接"
         }
     }

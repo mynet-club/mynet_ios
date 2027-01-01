@@ -528,10 +528,16 @@ int gnb_ios_get_peers_json(char *buf, size_t buf_size) {
         long long latency_ms = direct ? (long long)(latency / 1000) : 0;
         gnb_utc_action_t path = (direct || relay) ? gnb_utc_action(g_gnb_core, n->uuid64) : GNB_UTC_BLOCK;
         int utc = path == GNB_UTC_FORWARD;
-        int lan = direct == 4 &&
+        int lan = 0;
+#ifdef GNB_IOS_LAN_ENDPOINT
+        struct sockaddr_in endpoint = n->udp_sockaddr4;
+        lan_verified_at = gnb_ios_endpoint_verified_at(g_gnb_core, (size_t)i, endpoint);
+        lan = lan_verified_at && lan_verified_at <= g_gnb_core->now_time_sec &&
+            g_gnb_core->now_time_sec - lan_verified_at <= 6 && direct == 4 &&
             !(n->node_relay_mode & GNB_NODE_RELAY_FORCE) &&
             path == GNB_UTC_NATIVE &&
-            mobile_wifi_endpoint(interfaces, n->udp_sockaddr4);
+            mobile_wifi_endpoint(interfaces, endpoint);
+#endif
         off += (size_t)snprintf(buf + off, buf_size - off,
                  "%s{\"id\":\"%llu\",\"ip\":\"%s\",\"wan_ip\":\"%s\",\"connection_status\":\"%s\",\"direct\":%s,\"lan_direct\":%s,\"transport\":\"%s\",\"latency_ms\":%lld,"
                  "\"proxy_ready\":%s,\"rx\":%llu,\"tx\":%llu,\"last_seen\":%llu,\"lan_verified_at\":%llu}",

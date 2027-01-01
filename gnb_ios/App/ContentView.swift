@@ -26,7 +26,7 @@ struct ContentView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(model.activeTab == 1 ? nil : .light)
         .sheet(isPresented: $showAlbum) {
             NavigationView {
                 AlbumHome(model: model)
@@ -87,7 +87,7 @@ struct ContentView: View {
     private var tabContent: some View {
         switch model.activeTab {
         case 0: ConnectTab(model: model)
-        case 1: NodesTab(model: model)
+        case 1: NodesTab(model: model).background(Color(uiColor: .systemGroupedBackground))
         default: SettingsTab(model: model)
         }
     }
