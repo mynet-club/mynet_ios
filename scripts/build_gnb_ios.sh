@@ -74,8 +74,8 @@ case "${MODE}" in
     CC="clang"
     AR="ar"
     ARCH_FLAGS=""
-    OUT_DIR="${ROOT_DIR}/dist/host-check"
-    OBJ_DIR="${ROOT_DIR}/build/host-check"
+    OUT_DIR="${MYNET_HOST_OUT:-${ROOT_DIR}/dist/host-check}"
+    OBJ_DIR="${MYNET_HOST_OBJ:-${ROOT_DIR}/build/host-check}"
     ;;
   *)
     echo "Usage: $0 [iphoneos|iphonesimulator|host]" >&2
