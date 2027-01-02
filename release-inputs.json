@@ -1,7 +1,7 @@
 {
   "version": "1.0.0-beta.5",
   "build": 44,
-  "agent": "4310f12c3aeb079e98593dd70af06917cb02b271",
+  "agent": "ece3d3dc305ae252b5549ee3a6533551ad83dca9",
   "utc": "d9c454ab37c0051ca9d4a3ece0d0616e43d466c0",
   "components": {
     "agent": "1.0.0-beta.5",
