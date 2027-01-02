@@ -1,16 +1,16 @@
 {
-  "version": "1.0.0-beta.1",
-  "build": 41,
-  "agent": "7999049dab56b372201e8aadb5147aaa78afb269",
+  "version": "1.0.0-beta.2",
+  "build": 42,
+  "agent": "44307ed3149be8f379e05f4c6cd58ecde9d3e2c5",
   "utc": "d9c454ab37c0051ca9d4a3ece0d0616e43d466c0",
   "components": {
-    "agent": "1.0.0-beta.1",
-    "gnb": "1.7.0-beta-rc.4",
+    "agent": "1.0.0-beta.2",
+    "gnb": "1.7.0-beta-rc.5",
     "gnb_protocol": "1.7.0",
     "utc": "1.3.0-rc.20"
   },
-  "gnb_checkout": "45b3607510540cc704ef288d38c0e8452133ccc0",
+  "gnb_checkout": "f52186e2110581038d11ade38cc573f45bce9bf0",
   "gnb_scope": "public-beta",
   "display_name": "MyNet 1.0 Beta",
-  "release_build": "32c8cca8"
+  "release_build": "e2a99408"
 }
