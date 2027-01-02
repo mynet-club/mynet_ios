@@ -1,3 +1,3 @@
 enum ReleaseBuild {
-    static let id = "e2a99408"
+    static let id = "18f3b5c3"
 }

@@ -27,7 +27,7 @@ for key in ("agent", "gnb", "gnb_protocol", "utc"):
         raise SystemExit(f"Invalid {key} component version")
 if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", inputs["version"]):
     raise SystemExit("Invalid version")
-if type(inputs["build"]) is not int or inputs["build"] <= 41:
+if type(inputs["build"]) is not int or inputs["build"] <= 42:
     raise SystemExit("Invalid build")
 # Local Xcode builds and workflow archives must report the same identity.
 for target in ("App", "PacketTunnel"):
